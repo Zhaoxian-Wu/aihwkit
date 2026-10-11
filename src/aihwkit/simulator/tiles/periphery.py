@@ -1269,7 +1269,8 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
         indexed forward/backward/update versions.
 
         Args:
-            indices : torch.tensor with int indices
+            indices: Valid convolution indices representable by ``torch.int``.
+                Converted to a contiguous integer tensor for the native interface.
             image_sizes: [C_in, H_in, W_in, H_out, W_out] sizes
 
         Raises:
@@ -1287,9 +1288,12 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
 
         if self.in_trans or self.out_trans:
             raise TileError("Transposed indexed versions not supported (assumes NC(D)HW)")
+        native_indices = indices.int().contiguous()
+        self.tile.set_matrix_indices(native_indices)
+        # The C++ tile stores a raw pointer; retain the exact native tensor.
+        self._indexed_indices = native_indices
         self.analog_ctx.set_indexed()
-        self.image_sizes = image_sizes
-        self.tile.set_matrix_indices(indices)
+        self.image_sizes = list(image_sizes)
 
     @no_grad()
     def joint_forward_indexed(
