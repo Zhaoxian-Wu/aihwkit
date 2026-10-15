@@ -9,6 +9,7 @@
 """High level analog tiles (analog)."""
 
 from typing import Optional, Tuple, Any
+from copy import deepcopy
 
 from torch import Tensor
 
@@ -18,6 +19,7 @@ from aihwkit.simulator.tiles.base import BaseTile
 from aihwkit.simulator.tiles.periphery import TileWithPeriphery
 from aihwkit.simulator.tiles.functions import AnalogFunction
 from aihwkit.simulator.parameters.base import RPUConfigGeneric
+from aihwkit.simulator.parameters.hidden_state import HiddenStateParameter
 from aihwkit.simulator.rpu_base import tiles
 
 
@@ -207,6 +209,11 @@ class AnalogTile(TileModule, TileWithPeriphery, RPUCudaSimulatorTileWrapper):
 
         meta_parameter = rpu_config.as_bindings()
         device_parameter = rpu_config.device.as_bindings(self.get_data_type())
+        self._hidden_state_policy = deepcopy(
+            getattr(rpu_config.runtime, "hidden_state", HiddenStateParameter())
+        )
+        self._hidden_state_policy.apply(device_parameter)
+        self._hidden_state_device_schema = type(device_parameter).__name__
 
         return meta_parameter.create_array(x_size, d_size, device_parameter)
 
@@ -268,6 +275,11 @@ class AnalogTileWithoutPeriphery(TileModule, BaseTile, RPUCudaSimulatorTileWrapp
 
         meta_parameter = rpu_config.as_bindings()
         device_parameter = rpu_config.device.as_bindings(self.get_data_type())
+        self._hidden_state_policy = deepcopy(
+            getattr(rpu_config.runtime, "hidden_state", HiddenStateParameter())
+        )
+        self._hidden_state_policy.apply(device_parameter)
+        self._hidden_state_device_schema = type(device_parameter).__name__
 
         return meta_parameter.create_array(x_size, d_size, device_parameter)
 

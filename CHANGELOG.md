@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ### Added 
 
+* Add opt-in lazy hidden-state storage and compact checkpoints for ConstantStep and LinearStep training tiles, with explicit operation contracts and AnalogContext residual recovery.
 * Define data attribution for AnalogContext with read-only protection [(\#765)](https://github.com/IBM/aihwkit/pull/765)
 * Non-zero gamma support in ChoppedTransferCompound [(\#764)](https://github.com/IBM/aihwkit/pull/764)
 * Add a section to the README linking to aihwkit-lightning [(\#804)](https://github.com/IBM/aihwkit/pull/804)

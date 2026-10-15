@@ -171,10 +171,22 @@ void SimpleRPUDevice<T>::resetCols(
 template <typename T>
 void SimpleRPUDevice<T>::populate(const SimpleRPUDeviceMetaParameter<T> &p, RealWorldRNG<T> *rng) {
 
+  if ((p.forbidden_operations && !p.lazy_hidden_state) || (p.forbidden_operations & ~15U)) {
+    throw std::runtime_error("Invalid hidden-state policy");
+  }
+  if (p.lazy_hidden_state && p.implements() != DeviceUpdateType::ConstantStep &&
+      p.implements() != DeviceUpdateType::LinearStep) {
+    throw std::runtime_error("AUTO hidden state supports only ConstantStep and LinearStep devices");
+  }
   par_storage_ = p.cloneUnique();
   par_storage_->initialize();
 
-  if (p.drift.nu > (T)0.0) {
+  if ((p.forbidden_operations & 4) && p.drift.nu > (T)0) {
+    if (!p.drift.isSimpleDrift()) {
+      for (int i = 0; i < this->size_; ++i) { rng->sampleGauss(); }
+    }
+    wdrifter_ = nullptr;
+  } else if (p.drift.nu > (T)0.0) {
     wdrifter_ = RPU::make_unique<WeightDrifter<T>>(this->size_, p.drift, rng);
   } else {
     wdrifter_ = nullptr;

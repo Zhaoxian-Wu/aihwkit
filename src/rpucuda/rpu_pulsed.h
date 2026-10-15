@@ -79,6 +79,14 @@ public:
 
   virtual const PulsedMetaParameter<T> &getMetaPar() const { return par_; };
 
+  std::vector<HiddenStateInfo<T>> getDeviceParameterStorage() const override {
+    if (!rpu_device_) { throw std::runtime_error("Device not initialized"); }
+    return rpu_device_->getDPStorage();
+  }
+  void setDeviceParameterConstants(const std::vector<HiddenStateInfo<T>> &state) override {
+    if (!rpu_device_) { throw std::runtime_error("Device not initialized"); }
+    rpu_device_->setDPConstants(state);
+  }
   void getDeviceParameterNames(std::vector<std::string> &names) const override;
   void getDeviceParameter(std::vector<T *> &data_ptrs) override;
   void setDeviceParameter(const std::vector<T *> &data_ptrs) override;

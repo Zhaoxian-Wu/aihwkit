@@ -42,3 +42,5 @@ from .inference import (
     SimpleDriftParameter,
     DriftParameter,
 )
+
+from .hidden_state import HiddenStateParameter, HiddenStatePolicy

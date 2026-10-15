@@ -82,6 +82,75 @@ allow using them in the context of neural networks. A full description of the
 available arrays and its methods can be found at
 :py:mod:`aihwkit.simulator.tiles`.
 
+Lazy hidden state and compact checkpoints
+"""""""""""""""""""""""""""""""""""""""""
+
+ConstantStep and LinearStep training devices, including ``EcRamPresetDevice``,
+support an opt-in policy that stores inactive hidden fields as exact scalars
+instead of weight-sized matrices. Required update parameters and realized
+device-to-device variation remain dense. The default policy is ``EAGER`` with
+dense checkpoints; compound and reference devices reject ``AUTO`` and compact
+checkpoints.
+
+Enable the policy before constructing a tile or layer::
+
+    from aihwkit.nn import AnalogLinear
+    from aihwkit.simulator.configs import SingleRPUConfig
+    from aihwkit.simulator.parameters import HiddenStateParameter, HiddenStatePolicy
+    from aihwkit.simulator.presets.devices import EcRamPresetDevice
+
+    rpu_config = SingleRPUConfig(device=EcRamPresetDevice())
+    rpu_config.runtime.hidden_state = HiddenStateParameter(
+        policy=HiddenStatePolicy.AUTO,
+        checkpoint_format="compact",
+    )
+    layer = AnalogLinear(128, 96, bias=False, rpu_config=rpu_config)
+    tile = next(layer.analog_tiles())
+    info = tile.get_hidden_state_info()
+    checkpoint = layer.state_dict()
+
+``get_hidden_state_info()`` reports each field's representation, logical shape,
+dtype, and native CPU/CUDA allocation bytes without materializing its values.
+CUDA allocation accounting is provided for optional fields; other fields can
+report ``None``. These values do not represent total process memory or VRAM.
+Default inactive fields remain scalar-backed on CPU, across CUDA conversion,
+cloning, and checkpoint recovery. Nondefault uniform fields can still require
+dense storage during construction or for a CUDA consumer.
+
+``export_hidden_state()`` produces a versioned record whose named fields contain
+matrix tensors, scalar tensors, or ``None`` for forbidden fields.
+``import_hidden_state()`` validates the schema, shape, dtype, and operation
+contract before importing values. Nonuniform imports promote optional fields
+to dense storage. The legacy dense hidden-parameter API remains available when
+all fields are readable; its returned tensor requires a temporary dense allocation.
+
+If a training protocol never uses particular physical operations, declare them
+explicitly at construction with ``forbidden_operations``, for example::
+
+    rpu_config.runtime.hidden_state = HiddenStateParameter(
+        policy=HiddenStatePolicy.AUTO,
+        checkpoint_format="compact",
+        forbidden_operations=("decay", "diffusion", "drift", "reset"),
+    )
+
+Forbidden operations require both ``AUTO`` and compact checkpoints. Direct
+native calls to those operations raise before changing weights, and automatic
+post-update decay/diffusion skips them. A field is omitted only when all its
+consumers are forbidden: reset bias remains available to decay when only reset
+is forbidden. Nonzero scalar bias can therefore require CUDA storage for an
+allowed reset or dense decay consumer. Zero bias still permits stochastic reset
+noise when reset is allowed. The tile captures its immutable policy at construction.
+
+Compact model checkpoints save physical weights once and record the
+``AnalogContext`` view mode and any independent BUFFER residual separately.
+Save optimizer state alongside model state to recover optimizer moments.
+Old dense checkpoints remain readable. Use ``load_rpu_config=False`` to keep
+the target's new policy during legacy model loading. Ambiguous legacy context
+entries are preserved in ``tile.analog_legacy_context``; after establishing that
+an entry was a BUFFER residual, call ``tile.restore_legacy_context_buffer()``.
+Restoration is automatic when the target already declares BUFFER mode. Older
+AIHWKit versions cannot read the compact format.
+
 Resistive processing units
 --------------------------
 

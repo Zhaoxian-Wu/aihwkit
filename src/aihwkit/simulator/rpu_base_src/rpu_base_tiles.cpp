@@ -760,6 +760,75 @@ void declare_rpu_tiles(py::module &m, std::string type_name_add) {
            Returns:
                list: list of hidden parameter names.
           )pbdoc")
+      .def("get_hidden_state_info", [](Class &self) {
+        std::lock_guard<std::mutex> lock(self.mutex_);
+        std::vector<std::string> names; self.getDeviceParameterNames(names);
+        auto storage = self.getDeviceParameterStorage(); py::dict result;
+        auto cuda_bytes = self.getHiddenStateCudaBytes();
+        for (size_t i = 0; i < names.size(); ++i) {
+          py::dict item;
+          item["kind"] = storage[i].kind == RPU::HiddenStateKind::Dense ? "dense" :
+                         storage[i].kind == RPU::HiddenStateKind::Constant ? "constant" : "forbidden";
+          item["allocated_bytes"] = storage[i].allocated_bytes;
+          item["cuda_allocated_bytes"] = cuda_bytes.count(names[i]) ?
+              py::cast(cuda_bytes.at(names[i])) : py::none();
+          result[py::str(names[i])] = item;
+        }
+        return result;
+      })
+      .def("export_hidden_state", [](Class &self) {
+        std::lock_guard<std::mutex> lock(self.mutex_);
+        std::vector<std::string> names; self.getDeviceParameterNames(names);
+        auto storage = self.getDeviceParameterStorage();
+        DEFAULT_TENSOR_OPTIONS;
+        py::dict result; std::vector<T_RPU *> ptrs(names.size(), nullptr);
+        std::vector<torch::Tensor> tensors;
+        for (size_t i = 0; i < names.size(); ++i) {
+          if (storage[i].kind == RPU::HiddenStateKind::Forbidden) {
+            result[py::str(names[i])] = py::none();
+          } else if (storage[i].kind == RPU::HiddenStateKind::Constant) {
+            torch::Tensor value = torch::empty({}, default_options);
+            *reinterpret_cast<T_RPU *>(value.data_ptr<T>()) = storage[i].value;
+            result[py::str(names[i])] = value;
+          } else {
+            torch::Tensor value = torch::empty({self.getDSize(), self.getXSize()}, default_options);
+            ptrs[i] = reinterpret_cast<T_RPU *>(value.data_ptr<T>());
+            tensors.push_back(value); result[py::str(names[i])] = value;
+          }
+        }
+        self.getDeviceParameter(ptrs);
+        return result;
+      })
+      .def("import_hidden_state", [](Class &self, const py::dict &state) {
+        std::lock_guard<std::mutex> lock(self.mutex_);
+        std::vector<std::string> names; self.getDeviceParameterNames(names);
+        if (state.size() != names.size()) { throw std::runtime_error("Hidden state schema mismatch"); }
+        std::vector<T_RPU *> ptrs(names.size(), nullptr);
+        std::vector<RPU::HiddenStateInfo<T_RPU>> storage(names.size());
+        std::vector<torch::Tensor> tensors;
+        DEFAULT_TENSOR_OPTIONS;
+        for (size_t i = 0; i < names.size(); ++i) {
+          auto key = py::str(names[i]);
+          if (!state.contains(key)) { throw std::runtime_error("Missing hidden state field"); }
+          if (state[key].is_none()) { storage[i].kind = RPU::HiddenStateKind::Forbidden; continue; }
+          auto value = state[key].cast<torch::Tensor>();
+          if (value.scalar_type() != default_options.dtype().toScalarType()) {
+            throw std::runtime_error("Hidden state dtype mismatch");
+          }
+          value = value.detach().contiguous().cpu();
+          if (value.dim() == 0) {
+            storage[i].kind = RPU::HiddenStateKind::Constant;
+            storage[i].value = *reinterpret_cast<T_RPU *>(value.data_ptr<T>());
+          } else {
+            if (value.dim() != 2 || value.size(0) != self.getDSize() || value.size(1) != self.getXSize()) {
+              throw std::runtime_error("Hidden state shape mismatch");
+            }
+            ptrs[i] = reinterpret_cast<T_RPU *>(value.data_ptr<T>()); tensors.push_back(value);
+          }
+        }
+        self.setDeviceParameterConstants(storage);
+        self.setDeviceParameter(ptrs);
+      })
       .def(
           "get_hidden_parameters",
           [](Class &self) {
@@ -769,6 +838,11 @@ void declare_rpu_tiles(py::module &m, std::string type_name_add) {
             DEFAULT_TENSOR_OPTIONS;
             if (!v.size()) {
               return torch::empty({0}, default_options);
+            }
+            for (const auto &field : self.getDeviceParameterStorage()) {
+              if (field.kind == RPU::HiddenStateKind::Forbidden) {
+                throw std::runtime_error("Dense export cannot read forbidden hidden state");
+              }
             }
             torch::Tensor hidden_parameters =
                 torch::empty({(int)v.size(), self.getDSize(), self.getXSize()}, default_options);

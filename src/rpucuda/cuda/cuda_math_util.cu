@@ -640,6 +640,37 @@ template void elemscale<half_t>(
     const CudaContextPtr, half_t *, const int, const half_t *, param_t *, const half_t *);
 #endif
 
+template <typename T>
+__global__ void kernelElemDecay(T *W, int size, const T *A, param_t *bounds,
+                                T alpha, const T *shift, T scalar, T shift_scalar) {
+  RPU_CUDA_1D_KERNEL_LOOP(idx, size) {
+    T a = A ? A[idx] : scalar;
+    T b = shift ? shift[idx] : shift_scalar;
+    T w = (W[idx] - b) * ((T)1 + alpha * (a - (T)1)) + b;
+    param4_t par = reinterpret_cast<param4_t *>(bounds)[idx];
+    w = (w > (T)par.z) ? (T)par.z : w;
+    w = (w < (T)par.x) ? (T)par.x : w;
+    W[idx] = w;
+  }
+}
+template <typename T>
+void elemdecay(const CudaContextPtr context, T *W, int size, const T *A,
+               param_t *bounds, T alpha, const T *shift, T scalar, T shift_scalar) {
+  int threads = context->getNThreads();
+  kernelElemDecay<T><<<context->getNBlocks(size, threads), threads, 0, context->getStream()>>>(
+      W, size, A, bounds, alpha, shift, scalar, shift_scalar);
+}
+template void elemdecay<float>(const CudaContextPtr, float *, int, const float *,
+                               param_t *, float, const float *, float, float);
+#ifdef RPU_USE_DOUBLE
+template void elemdecay<double>(const CudaContextPtr, double *, int, const double *,
+                                param_t *, double, const double *, double, double);
+#endif
+#ifdef RPU_DEFINE_CUDA_HALF_ARRAY
+template void elemdecay<half_t>(const CudaContextPtr, half_t *, int, const half_t *,
+                                param_t *, half_t, const half_t *, half_t, half_t);
+#endif
+
 // C = A.*B
 template <typename T>
 __global__ void kernelElemMul(T *dev_C, const int size, const T *dev_A, const T *dev_B) {

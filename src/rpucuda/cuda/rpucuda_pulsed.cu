@@ -249,15 +249,21 @@ template <typename T> void RPUCudaPulsed<T>::printToStream(std::stringstream &ss
 
 template <typename T> void RPUCudaPulsed<T>::decayWeights(T alpha, bool bias_no_decay) {
   CHECK_RPU_DEVICE_INIT;
+  rpu_device_->getPar().checkOperation(1);
+  CHECK_RPU_DEVICE_INIT;
   rpucuda_device_->decayWeights(this->dev_weights_->getData(), alpha, bias_no_decay);
 }
 
 template <typename T> void RPUCudaPulsed<T>::decayWeights(bool bias_no_decay) {
   CHECK_RPU_DEVICE_INIT;
+  rpu_device_->getPar().checkOperation(1);
+  CHECK_RPU_DEVICE_INIT;
   rpucuda_device_->decayWeights(this->dev_weights_->getData(), bias_no_decay);
 }
 
 template <typename T> void RPUCudaPulsed<T>::driftWeights(T time_since_last_call) {
+  CHECK_RPU_DEVICE_INIT;
+  rpu_device_->getPar().checkOperation(4);
   CHECK_RPU_DEVICE_INIT;
   rpucuda_device_->driftWeights(this->dev_weights_->getData(), time_since_last_call);
 }
@@ -326,6 +332,8 @@ bool RPUCudaPulsed<T>::swaWeights(
 }
 
 template <typename T> void RPUCudaPulsed<T>::resetCols(int start_col, int n_cols, T reset_prob) {
+  CHECK_RPU_DEVICE_INIT;
+  rpu_device_->getPar().checkOperation(8);
 
   if (reset_prob) {
     CHECK_RPU_DEVICE_INIT;

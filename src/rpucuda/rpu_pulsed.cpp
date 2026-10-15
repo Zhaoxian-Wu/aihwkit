@@ -188,10 +188,14 @@ template <typename T> void RPUPulsed<T>::setLearningRate(T lr) {
 
 template <typename T> void RPUPulsed<T>::decayWeights(bool bias_no_decay) {
   CHECK_RPU_DEVICE_INIT;
+  rpu_device_->getPar().checkOperation(1);
+  CHECK_RPU_DEVICE_INIT;
   rpu_device_->decayWeights(this->getWeightsPtr(), bias_no_decay);
 }
 
 template <typename T> void RPUPulsed<T>::decayWeights(T alpha, bool bias_no_decay) {
+  CHECK_RPU_DEVICE_INIT;
+  rpu_device_->getPar().checkOperation(1);
   CHECK_RPU_DEVICE_INIT;
   rpu_device_->decayWeights(this->getWeightsPtr(), alpha, bias_no_decay);
 }
@@ -217,6 +221,8 @@ template <typename T> void RPUPulsed<T>::diffuseWeightsPink() {
 }
 
 template <typename T> void RPUPulsed<T>::resetCols(int start_col, int n_cols, T reset_prob) {
+  CHECK_RPU_DEVICE_INIT;
+  rpu_device_->getPar().checkOperation(8);
   if (reset_prob) {
     CHECK_RPU_DEVICE_INIT;
     rpu_device_->resetCols(this->getWeightsPtr(), start_col, n_cols, reset_prob, *this->rw_rng_);
@@ -224,6 +230,8 @@ template <typename T> void RPUPulsed<T>::resetCols(int start_col, int n_cols, T 
 }
 
 template <typename T> void RPUPulsed<T>::driftWeights(T time_since_last_call) {
+  CHECK_RPU_DEVICE_INIT;
+  rpu_device_->getPar().checkOperation(4);
   CHECK_RPU_DEVICE_INIT;
   rpu_device_->driftWeights(this->getWeightsPtr(), time_since_last_call, *this->rng_);
 }

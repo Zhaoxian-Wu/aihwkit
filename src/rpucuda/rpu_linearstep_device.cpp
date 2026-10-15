@@ -95,10 +95,10 @@ template <typename T> void LinearStepRPUDevice<T>::printDP(int x_count, int d_co
       std::cout << w_slope_up_[i][j] << ",";
       std::cout << w_slope_down_[i][j] << ">]";
       std::cout.precision(10);
-      std::cout << this->w_decay_scale_[i][j] << ", ";
+      std::cout << this->w_decay_scale_.value(i * this->x_size_ + j) << ", ";
       std::cout.precision(6);
-      std::cout << this->w_diffusion_rate_[i][j] << ", ";
-      std::cout << this->w_reset_bias_[i][j];
+      std::cout << this->w_diffusion_rate_.value(i * this->x_size_ + j) << ", ";
+      std::cout << this->w_reset_bias_.value(i * this->x_size_ + j);
       if (persist_if) {
         std::cout << ", " << this->w_persistent_[i][j];
       }

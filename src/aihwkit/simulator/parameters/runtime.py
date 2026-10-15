@@ -9,9 +9,10 @@
 
 """Runtime parameters for settings at simulation time."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from .helpers import _PrintableMixin
 from .enums import RPUDataType
+from .hidden_state import HiddenStateParameter
 
 
 @dataclass
@@ -23,6 +24,9 @@ class RuntimeParameter(_PrintableMixin):
     scaling, and define the properties of the analog-matvec
     computations, such as noise and non-idealities (e.g. IR-drop).
     """
+
+    hidden_state: HiddenStateParameter = field(default_factory=HiddenStateParameter)
+    """Native hidden-state storage and checkpoint policy (eager by default)."""
 
     data_type: RPUDataType = RPUDataType.FLOAT
     """Data type to use for the C++ bindings and simulations.

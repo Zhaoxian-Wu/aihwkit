@@ -19,8 +19,8 @@ from aihwkit.simulator.parameters.base import RPUConfigGeneric
 from aihwkit.simulator.rpu_base import cuda, tiles
 from aihwkit.simulator.tiles.base import SimulatorTileWrapper
 from aihwkit.exceptions import ArgumentError
+from aihwkit.simulator.parameters.hidden_state import HiddenStateParameter
 from aihwkit.optim.context import AnalogContext
-
 
 if cuda.is_compiled():
     MAP_TILE_CLASS_TO_CUDA = {
@@ -493,7 +493,10 @@ class RPUCudaSimulatorTileWrapper(SimulatorTileWrapper):
             not be performed.
         """
 
-        if self.rpu_config.device.requires_diffusion():
+        forbidden = getattr(
+            self, "_hidden_state_policy", HiddenStateParameter()
+        ).forbidden_operations
+        if self.rpu_config.device.requires_diffusion() and "diffusion" not in forbidden:
             self.tile.diffuse_weights()
-        if self.rpu_config.device.requires_decay():
+        if self.rpu_config.device.requires_decay() and "decay" not in forbidden:
             self.tile.decay_weights()

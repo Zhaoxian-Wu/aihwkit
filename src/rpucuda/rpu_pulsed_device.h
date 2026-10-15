@@ -251,6 +251,12 @@ public:
 
   PulsedRPUDevice<T> *clone() const override { RPU_FATAL("Needs implementation"); };
 
+  std::vector<HiddenStateInfo<T>> getDPStorage() const override;
+  void setDPConstants(const std::vector<HiddenStateInfo<T>> &state) override;
+  const HiddenField<T> &decayField() const { return w_decay_scale_; }
+  const HiddenField<T> &diffusionField() const { return w_diffusion_rate_; }
+  const HiddenField<T> &resetField() const { return w_reset_bias_; }
+  const HiddenField<T> &persistentField() const { return w_persistent_; }
   void getDPNames(std::vector<std::string> &names) const override;
   void getDeviceParameter(T **weights, std::vector<T *> &data_ptrs) override;
   void setDeviceParameter(T **out_weights, const std::vector<T *> &data_ptrs) override;
@@ -296,10 +302,10 @@ protected:
   T **w_min_bound_ = nullptr;
   T **w_scale_up_ = nullptr;
   T **w_scale_down_ = nullptr;
-  T **w_decay_scale_ = nullptr;
-  T **w_diffusion_rate_ = nullptr;
-  T **w_reset_bias_ = nullptr;
-  T **w_persistent_ = nullptr;
+  HiddenField<T> w_decay_scale_;
+  HiddenField<T> w_diffusion_rate_;
+  HiddenField<T> w_reset_bias_;
+  HiddenField<T> w_persistent_;
 
   RealWorldRNG<T> write_noise_rng_{0};
   virtual void applyUpdateWriteNoise(T **weights);

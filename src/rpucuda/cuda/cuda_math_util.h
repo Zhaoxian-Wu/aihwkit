@@ -159,6 +159,11 @@ void elemscalealpha(
     const T alpha,
     const T *dev_shift = nullptr);
 
+// Pointer-or-scalar device decay, preserving clipping and reset-bias arithmetic.
+template <typename T>
+void elemdecay(const CudaContextPtr context, T *W, int size, const T *A,
+               param_t *bounds, T alpha, const T *shift, T scalar, T shift_scalar);
+
 // W += A, A = W
 template <typename T> void elemaddcopy(const CudaContextPtr context, T *W, T *A, const int size);
 
