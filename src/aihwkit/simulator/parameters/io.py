@@ -214,10 +214,24 @@ class IOParameters(_PrintableMixin):
     deviation ``w_read_asymmetry_dtod``).
     """
 
+    bm_per_vector: bool = False
+    """Opt in to independent CUDA bound-management retries.
+
+    Completed vectors are frozen and only failed vectors double their BM gain.
+    Forward and backward use the same implementation, selected independently
+    through their respective IOParameters. CPU execution retains legacy behavior.
+    Supported with ITERATIVE and ITERATIVE_WORST_CASE, for ONE_PASS and
+    POS_NEG_SEPARATE MVMs.
+    Limits retain the strict ``>`` comparison: a factor limit of 1000 permits
+    an actual gain of 1024. A clipped attempt at that gain is published with a
+    factor-limit status; resolution limits are handled independently.
+    """
+
     max_bm_factor: int = 1000
     """Maximal bound management factor.
 
-    If this factor is reached then the iterative process is stopped.
+    The first attempted factor strictly greater than this value is the final
+    attempt, even if it still clips. Thus 1000 permits an actual factor of 1024.
     """
 
     max_bm_res: float = 0.25
