@@ -100,6 +100,60 @@ def test_active_variation_and_updates_match_eager(device, factory):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("hidden_state", ["constant", "varying", "forbidden"])
+def test_parallel_init_preserves_lazy_state_and_infinite_granularity(
+    monkeypatch, device, hidden_state
+):
+    """Large parallel construction keeps the lazy contract and IG unit scale."""
+    monkeypatch.setenv("AIHWKIT_PARALLEL_DEVICE_INIT", "1")
+    forbidden = ("decay", "diffusion", "drift", "reset") if hidden_state == "forbidden" else ()
+    cfg = config(True, ConstantStepDevice, forbidden)
+    cfg.device.dw_min = 0.0
+    cfg.device.dw_min_dtod = 0.2
+    cfg.device.up_down = 0.0
+    cfg.device.up_down_dtod = 0.0
+    if hidden_state != "constant":
+        cfg.device.diffusion = 0.01
+        cfg.device.diffusion_dtod = 0.1
+        cfg.device.reset = 0.03
+        cfg.device.reset_dtod = 0.02
+        cfg.device.lifetime = 100.0
+        cfg.device.lifetime_dtod = 0.1
+
+    lazy = AnalogTile(256, 256, rpu_config=cfg, bias=False).to(device)
+    info = lazy.get_hidden_state_info()
+    expected = {"constant": "constant", "varying": "dense", "forbidden": "forbidden"}
+    for name in OPTIONAL[:3]:
+        assert info[name]["kind"] == expected[hidden_state]
+        if hidden_state != "varying":
+            assert info[name]["allocated_bytes"] == 0
+
+    if hidden_state == "forbidden":
+        assert all(lazy.export_hidden_state()["fields"][name] is None for name in OPTIONAL)
+        return
+
+    eager_cfg = deepcopy(cfg)
+    eager_cfg.runtime.hidden_state = HiddenStateParameter()
+    eager = AnalogTile(256, 256, rpu_config=eager_cfg, bias=False).to(device)
+    lazy_parameters = lazy.get_hidden_parameters()
+    eager_parameters = eager.get_hidden_parameters()
+    for name in lazy_parameters:
+        if "weights" not in name:
+            torch.testing.assert_close(
+                lazy_parameters[name], eager_parameters[name], rtol=0, atol=0
+            )
+    torch.testing.assert_close(
+        lazy_parameters["dwmin_up"], torch.ones_like(lazy_parameters["dwmin_up"]), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        lazy_parameters["dwmin_down"],
+        torch.ones_like(lazy_parameters["dwmin_down"]),
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_compact_clone_restore_and_device_moves_keep_constants_unallocated(device):
     original = tile(config(), device)
     original.analog_ctx.enable_buffer()
