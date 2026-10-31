@@ -1362,7 +1362,8 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
         indexed forward/backward/update versions.
 
         Args:
-            indices: Tensor with convolution indices for the native interface.
+            indices: Valid convolution indices representable by ``torch.int``.
+                Converted to a contiguous integer tensor for the native interface.
             image_sizes: [C_in, H_in, W_in, H_out, W_out] sizes
             convolution_parameters: Standard convolution represented by the
                 indices. Required for indexed digital gradient accumulation.
@@ -1401,9 +1402,12 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
             ):
                 raise ValueError("Convolution parameters do not match the indexed tile geometry")
 
+        native_indices = indices.int().contiguous()
+        self.tile.set_matrix_indices(native_indices)
+        # The C++ tile stores a raw pointer; retain the exact native tensor.
+        self._indexed_indices = native_indices
         self.analog_ctx.set_indexed()
-        self.image_sizes = image_sizes
-        self.tile.set_matrix_indices(indices)
+        self.image_sizes = list(image_sizes)
         self.indexed_conv_parameters = convolution_parameters
 
     @no_grad()

@@ -697,6 +697,7 @@ class SimulatorTileWrapper:
         # this is should not be saved.
         current_dict.pop("image_sizes", None)
         current_dict.pop("indexed_conv_parameters", None)
+        current_dict.pop("_indexed_indices", None)
         # Shared weight tensor is rebuilt by _bind_shared_weights().
         current_dict.pop("_shared_weight_tensor", None)
 
@@ -755,6 +756,7 @@ class SimulatorTileWrapper:
             current_dict.pop("analog_alpha_scale", None)  # legacy
             current_dict.pop("image_sizes", None)  # should not be saved
             current_dict.pop("indexed_conv_parameters", None)
+            current_dict.pop("_indexed_indices", None)
 
             # legacy
             if "non_blocking" not in current_dict:

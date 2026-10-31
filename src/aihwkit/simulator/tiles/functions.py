@@ -45,6 +45,9 @@ class AnalogFunction(Function):
         ctx.indexed_conv_parameters = (
             getattr(analog_tile, "indexed_conv_parameters", None) if use_indexed else None
         )
+        ctx.use_indexed = use_indexed
+        ctx.indexed_native_indices = analog_tile._indexed_indices if use_indexed else None
+        ctx.indexed_image_sizes = list(analog_tile.image_sizes) if use_indexed else None
         if shared_weights is not None:
             ctx.shared_weights = shared_weights
             analog_tile.ensure_shared_weights(shared_weights)
@@ -80,47 +83,68 @@ class AnalogFunction(Function):
         runtime = analog_tile.get_runtime()
 
         shared_weights_grad = None
-        use_indexed = analog_ctx.use_indexed
+        use_indexed = ctx.use_indexed
 
         if ctx.shared_weights is not None:
             analog_tile.ensure_shared_weights(ctx.shared_weights)
 
-        # Call the backward function in the tile instance.
-        if use_indexed:
-            grad_input = analog_tile.backward_indexed(grad_output, ctx)
-        else:
-            grad_input = analog_tile.backward(grad_output, ctx)
+        # A later forward may have installed another input geometry.
+        restore_geometry = None
+        if use_indexed and analog_tile._indexed_indices is not ctx.indexed_native_indices:
+            restore_geometry = (
+                analog_tile._indexed_indices,
+                list(analog_tile.image_sizes),
+                analog_tile.indexed_conv_parameters,
+            )
+            analog_tile.set_indexed(
+                ctx.indexed_native_indices,
+                ctx.indexed_image_sizes,
+                convolution_parameters=ctx.indexed_conv_parameters,
+            )
 
-        if analog_ctx.use_torch_update:
-            if runtime.offload_input:
-                input_ = input_.to(analog_tile.device)
-
-            # Grad computed directly (for inference training)
-            shared_weights_grad = empty_like(ctx.shared_weights)
-            analog_tile.set_delta_weights(shared_weights_grad)
+        try:
+            # Call the backward function in the tile instance.
             if use_indexed:
-                analog_tile.update_indexed(input_, grad_output)
+                grad_input = analog_tile.backward_indexed(grad_output, ctx)
             else:
-                analog_tile.update(input_, grad_output)
-            analog_tile.reset_delta_weights()
-        else:
-            if getattr(analog_ctx, "digital_grad_accumulation", False):
+                grad_input = analog_tile.backward(grad_output, ctx)
+
+            if analog_ctx.use_torch_update:
                 if runtime.offload_input:
                     input_ = input_.to(analog_tile.device)
-                if runtime.offload_gradient:
-                    grad_output = grad_output.to(analog_tile.device)
-                analog_ctx.accumulate_digital_gradient(
-                    input_, grad_output, indexed_conv_parameters=ctx.indexed_conv_parameters
-                )
-            else:
-                # Store activation and errors for optimizer (for analog training)
-                analog_ctx.analog_input.append(input_)
 
-                if runtime.offload_gradient:
-                    store_gradients = grad_output.cpu()
+                # Grad computed directly (for inference training)
+                shared_weights_grad = empty_like(ctx.shared_weights)
+                analog_tile.set_delta_weights(shared_weights_grad)
+                if use_indexed:
+                    analog_tile.update_indexed(input_, grad_output)
                 else:
-                    store_gradients = grad_output
-                analog_ctx.analog_grad_output.append(store_gradients)
+                    analog_tile.update(input_, grad_output)
+                analog_tile.reset_delta_weights()
+            else:
+                if getattr(analog_ctx, "digital_grad_accumulation", False):
+                    if runtime.offload_input:
+                        input_ = input_.to(analog_tile.device)
+                    if runtime.offload_gradient:
+                        grad_output = grad_output.to(analog_tile.device)
+                    analog_ctx.accumulate_digital_gradient(
+                        input_, grad_output, indexed_conv_parameters=ctx.indexed_conv_parameters
+                    )
+                else:
+                    # Store activation and errors for optimizer (for analog training)
+                    analog_ctx.analog_input.append(input_)
+
+                    if runtime.offload_gradient:
+                        store_gradients = grad_output.cpu()
+                    else:
+                        store_gradients = grad_output
+                    analog_ctx.analog_grad_output.append(store_gradients)
+        finally:
+            if restore_geometry is not None:
+                indices, image_sizes, parameters = restore_geometry
+                analog_tile.set_indexed(
+                    indices, image_sizes, convolution_parameters=parameters
+                )
 
         ctx.saved_analog_tensors = []
         return None, None, grad_input, shared_weights_grad, None
