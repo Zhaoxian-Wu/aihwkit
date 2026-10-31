@@ -319,8 +319,17 @@ class _AnalogConvNdMapped(AnalogLayerBase, _ConvNd):
 
         Returns:
             tuple: weight matrix, bias vector
+
+        Raises:
+            RuntimeError: If a shared reference is requested. Request a view
+                from each individual tile instead.
         """
 
+        if kwargs.get("as_ref", False):
+            raise RuntimeError(
+                "Mapped convolutions cannot return a shared reference; "
+                "call get_weights(as_ref=True) on each individual tile"
+            )
         weight_lst = []
         for in_tiles in self.array:
             in_tile_weight = []

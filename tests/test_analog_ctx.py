@@ -590,6 +590,19 @@ class AnalogCtxSharedWeightsZeroCopyTest(ParametrizedTestCase):
         self.assertEqual(ref.data_ptr(), tile._shared_weight_tensor.data_ptr(),
                          "_get_tile_weights_ref should return shared tensor")
 
+    def test_public_weights_view_shares_cpu_tile_storage(self):
+        """get_weights(as_ref=True) should expose the CPU tile's shared storage."""
+        tile = self._get_tile(FloatingPointRPUConfig())
+        view, bias = tile.get_weights(as_ref=True)
+        self.assertIsNone(bias)
+        native_view, native_bias = tile.get_weights(as_ref=True, native_layout=True)
+        self.assertIsNone(native_bias)
+
+        self.assertEqual(view.data_ptr(), tile._shared_weight_tensor.data_ptr())
+        self.assertEqual(native_view.data_ptr(), tile._shared_weight_tensor.data_ptr())
+        self.assertEqual(view.shape, Size([6, 4]))
+        self.assertTrue(view.is_contiguous())
+
     # -- as_ref=True after update (the key new test) ---------------------------
 
     def test_as_ref_true_reflects_update_python_tile(self):
@@ -1084,6 +1097,39 @@ class SharedWeightsCudaBindingTest(ParametrizedTestCase):
 
         self.assertFalse(allclose(tile._shared_weight_tensor, snapshot),
                          "shared tensor should change after tile.update()")
+
+    def test_public_weights_view_exposes_contiguous_cuda_native_layout(self):
+        """The native view should be contiguous CUDA storage for collectives."""
+        self._skip_if_no_cuda()
+        model = AnalogLinear(4, 6, bias=False,
+                             rpu_config=FloatingPointRPUConfig()).cuda()
+        tile = next(model.analog_tiles())
+
+        view, bias = tile.get_weights(as_ref=True)
+        self.assertIsNone(bias)
+        native_view, native_bias = tile.get_weights(as_ref=True, native_layout=True)
+        self.assertIsNone(native_bias)
+        self.assertTrue(view.is_cuda)
+        self.assertTrue(native_view.is_cuda)
+        self.assertEqual(view.shape, Size([6, 4]))
+        self.assertEqual(native_view.shape, Size([4, 6]))
+        self.assertFalse(view.is_contiguous())
+        self.assertTrue(native_view.is_contiguous())
+        self.assertEqual(view.data_ptr(), native_view.data_ptr())
+        self.assertEqual(native_view.data_ptr(), tile._shared_weight_tensor.data_ptr())
+
+    def test_public_weights_view_write_updates_pulsed_cuda_tile(self):
+        """Writing the shared view should update a pulsed tile without staging."""
+        self._skip_if_no_cuda()
+        rpu = SingleRPUConfig(device=ConstantStepDevice())
+        model = AnalogLinear(4, 6, bias=False, rpu_config=rpu).cuda()
+        tile = next(model.analog_tiles())
+        expected = torch.linspace(-0.3, 0.3, 24, device="cuda").reshape(6, 4)
+
+        view, _ = tile.get_weights(as_ref=True, native_layout=True)
+        view.copy_(expected.t().contiguous())
+
+        self.assertTrue(allclose(tile.tile.get_weights(), expected.cpu()))
 
     def test_set_weights_reflects_in_shared_tensor_cuda(self):
         """tile.set_weights() should sync to the shared tensor on CUDA."""

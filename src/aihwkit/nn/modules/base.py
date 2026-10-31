@@ -5,6 +5,7 @@
 # Licensed under the MIT license. See LICENSE file in the project root for details.
 
 """Base class for adding functionality to analog layers."""
+
 from typing import Any, List, Optional, Tuple, NamedTuple, Union, Generator, Callable, TYPE_CHECKING
 from collections import OrderedDict
 import warnings
@@ -188,21 +189,27 @@ class AnalogLayerBase:
             return self.analog_module.set_weights(weight, bias, **kwargs)
         raise ModuleError(f"set_weights not implemented for {type(self).__name__} ")
 
-    def get_weights(self, **kwargs: Any) -> Tuple[Tensor, Optional[Tensor]]:
+    def get_weights(
+        self, *, as_ref: bool = False, **kwargs: Any
+    ) -> Tuple[Tensor, Optional[Tensor]]:
         """Get the weight (and bias) tensors from the analog crossbar.
 
         Args:
+            as_ref: Whether to return writable weight and bias views sharing
+                their backing storage. This requires a single tile with shared
+                physical-weight storage.
             **kwargs: see tile level,
                 e.g. :meth:`~aihwkit.simulator.tiles.analog.AnalogTile.get_weights`.
 
         Returns:
-            tuple: weight matrix, bias vector
+            A tuple containing the weight matrix and optional bias vector
+            in all modes.
 
         Raises:
             ModuleError: if not of type TileModule.
         """
         if hasattr(self, "analog_module"):
-            return self.analog_module.get_weights(**kwargs)
+            return self.analog_module.get_weights(as_ref=as_ref, **kwargs)
         raise ModuleError(f"get_weights not implemented for {type(self).__name__} ")
 
     def load_state_dict(

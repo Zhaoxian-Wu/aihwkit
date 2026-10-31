@@ -168,9 +168,13 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
             combined_weights = self._combine_weights_cuda(weight, bias)
             if apply_weight_scaling:
                 # apply_weight_scaling works on any device; re-transpose after.
-                combined_weights = self.apply_weight_scaling(
-                    combined_weights.t().contiguous(), weight_scaling_omega
-                ).t().contiguous()
+                combined_weights = (
+                    self.apply_weight_scaling(
+                        combined_weights.t().contiguous(), weight_scaling_omega
+                    )
+                    .t()
+                    .contiguous()
+                )
             self.tile.set_weights_cuda(combined_weights)
         else:
             combined_weights = self._combine_weights(weight, bias)
@@ -184,7 +188,12 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
 
     @no_grad()
     def get_weights(
-        self, apply_weight_scaling: bool = True, realistic: bool = False
+        self,
+        apply_weight_scaling: Optional[bool] = None,
+        realistic: bool = False,
+        *,
+        as_ref: bool = False,
+        native_layout: bool = False,
     ) -> Tuple[Tensor, Optional[Tensor]]:
         """Get the tile weights (and biases).
 
@@ -193,12 +202,40 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
         parameter).
 
         Note:
-             The returned weight is a copy of the internal weights (not a
-             pointer) and is always on CPU and detached.
+             Unless ``as_ref=True``, the returned weight is a copy of the
+             internal weights and is always on CPU and detached.
 
         Note:
-             By default tis is **not** a hardware realistic weight readout. Use
-            :meth:`read_weights` for a realistic transfer.
+             With ``as_ref=True``, weight and analog bias are writable views
+             into the same physical storage on the tile's current device.
+             Digital bias, if present, is a writable view of the separate bias
+             parameter. No digital output scales are applied. Physical-weight
+             writes bypass hardware update rules. This mode requires shared
+             backing storage and cannot be combined with scaling or realistic
+             readout. Reacquire views after moving or recreating the tile.
+
+        Note:
+             ``as_ref=True, native_layout=True`` is useful for explicit
+             per-tile weight synchronization in distributed training, such as
+             broadcasting CUDA weights with ``torch.distributed``/NCCL in DDP
+             workloads. The contiguous native weight view avoids a CPU copy or
+             a temporary contiguous tensor. Synchronization code must also
+             handle bias and any separate digital scale state as needed;
+             calling this getter does not initiate communication.
+
+        Note:
+             Reference reads expose unscaled physical weights, so their values
+             can differ from the logical weights returned by ``get_weights()``
+             when digital mapping/output scales are nontrivial. For comparison,
+             use ``get_weights(apply_weight_scaling=False)`` and account for
+             the CUDA transpose in native layout. The absence of scaling is
+             determined by ``as_ref=True``; ``native_layout`` only controls
+             layout. Synchronizing physical weights alone does not synchronize
+             the digital scales used to obtain logical layer weights.
+
+        Note:
+             By default this is **not** a hardware realistic weight readout.
+             Use :meth:`read_weights` for a realistic transfer.
 
         Args:
             apply_weight_scaling: Whether to return the weights with the
@@ -208,17 +245,64 @@ class TileWithPeriphery(BaseTile, SimulatorTileWrapper):
                 applied. If ``apply_weight_scaling`` is set to False, then
                 only the weight values that is programmed onto the
                 crossbar array are returned, without applying the
-                digital scales.
+                digital scales. If omitted, scaling is enabled for ordinary
+                reads and disabled for reference reads.
             realistic: whether to enable realistic read/write for
                 getting the weights. Internally calls
                 `read_weights`.
+            as_ref: Whether the returned weight and bias share their backing
+                storage instead of being ordinary readouts. Unsupported tile
+                types raise an error. The return value is always a tuple.
+            native_layout: Whether a reference uses the native storage layout.
+                Requires ``as_ref=True``. CUDA weight references use contiguous
+                ``[in_size, out_size]`` layout in this mode and the strided
+                ``[out_size, in_size]`` layout otherwise. CPU references use
+                ``[out_size, in_size]`` in either mode and may be noncontiguous
+                when an analog bias column is excluded. Bias is always a
+                separate ``[out_size]`` view. Splitting the returned views does
+                not split the physical backing buffer, which internal
+                synchronization code can still use as a whole. Intended for
+                device-resident synchronization, for example NCCL broadcasts
+                in DDP training; see the notes on unscaled reference values.
 
         Returns:
             a tuple where the first item is the ``[out_size, in_size]`` weight
             matrix; and the second item is either the ``[out_size]`` bias vector
-            or ``None`` if the tile is set not to use bias.
+            or ``None`` if the tile is set not to use bias. With
+            ``as_ref=True, native_layout=True``, CUDA weight layout is
+            ``[in_size, out_size]``. The tuple structure and bias shape are
+            unchanged in all modes.
+
+        Raises:
+            ValueError: If native layout is requested without a reference, or
+                a reference is requested with scaling or realistic readout.
+            RuntimeError: If shared physical storage is unavailable.
 
         """
+        if native_layout and not as_ref:
+            raise ValueError("native_layout=True requires as_ref=True")
+        if as_ref:
+            if realistic or apply_weight_scaling:
+                raise ValueError(
+                    "as_ref=True cannot be combined with realistic=True or "
+                    "apply_weight_scaling=True"
+                )
+            if self._shared_weight_tensor is None:
+                raise RuntimeError(
+                    f"{type(self.tile).__name__} does not expose shared physical-weight storage"
+                )
+            combined_weights = self._shared_weight_tensor
+            if combined_weights.is_cuda:
+                combined_weights = combined_weights.t()
+            weight, bias = self._separate_weights(combined_weights)
+            if native_layout and combined_weights.is_cuda:
+                weight = weight.t()
+            if self.digital_bias:
+                bias = self.bias.detach()
+            return weight, bias
+
+        if apply_weight_scaling is None:
+            apply_weight_scaling = True
         if realistic:
             return self.read_weights(apply_weight_scaling=apply_weight_scaling)
 

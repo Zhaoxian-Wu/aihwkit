@@ -136,8 +136,18 @@ class TileModuleArray(Module, TileModuleBase):
 
         Returns:
             tuple: weight matrix, bias vector
+
+        Raises:
+            RuntimeError: If a shared reference is requested. Concatenating
+                multiple tiles cannot preserve shared storage; request a view
+                from each individual tile instead.
         """
 
+        if kwargs.get("as_ref", False):
+            raise RuntimeError(
+                "Tile arrays cannot return a shared reference; call get_weights(as_ref=True) "
+                "on each individual tile"
+            )
         weight_lst = []
         for in_tiles in self.array:
             in_tile_weight = []
