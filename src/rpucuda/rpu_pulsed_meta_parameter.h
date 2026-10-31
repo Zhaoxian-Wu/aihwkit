@@ -96,6 +96,7 @@ template <typename T> struct IOMetaParameter {
   T nm_decay = (T)1e-3; // minibatches for AverageAbsMax
 
   BoundManagementType bound_management = BoundManagementType::None;
+  bool bm_per_vector = false; // opt-in CUDA per-vector retries, shared by forward and backward
   bool bm_test_negative_bound = true;
   int max_bm_factor = 1000; // absolute max of BM
   T max_bm_res =

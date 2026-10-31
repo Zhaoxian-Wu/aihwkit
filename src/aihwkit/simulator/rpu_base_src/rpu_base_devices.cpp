@@ -492,6 +492,7 @@ template <typename T> void declare_rpu_devices(py::module &m, std::string type_n
       .def_readwrite("inp_sto_round", &RPU::IOMetaParameter<T>::inp_sto_round)
       .def_readwrite("is_perfect", &RPU::IOMetaParameter<T>::is_perfect)
       .def_readwrite("max_bm_factor", &RPU::IOMetaParameter<T>::max_bm_factor)
+      .def_readwrite("bm_per_vector", &RPU::IOMetaParameter<T>::bm_per_vector)
       .def_readwrite("max_bm_res", &RPU::IOMetaParameter<T>::max_bm_res)
       .def_readwrite("nm_assumed_wmax", &RPU::IOMetaParameter<T>::nm_assumed_wmax)
       .def_readwrite("nm_decay", &RPU::IOMetaParameter<T>::nm_decay)

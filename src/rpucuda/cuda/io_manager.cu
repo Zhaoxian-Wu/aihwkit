@@ -324,6 +324,56 @@ __global__ void kernelUpdateScaleValuesAndInitialize(
   }
 }
 
+// Per-vector retry state is updated only after a complete ADC attempt. Limits are
+// intentionally strict >, matching legacy: metadata 1000 permits gain 1024.
+template <typename T>
+__global__ void kernelFinishPerVectorAttempt(
+    const int batch, const int round, const int *clipped, int *status, int *failures,
+    int *completion_round, const T *gain, const T max_factor, const T res_limit,
+    int *any_active) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= batch || status[i] != 0) {
+    return;
+  }
+  if (clipped[i] == 0) {
+    status[i] = 1;
+  } else {
+    failures[i]++;
+    if (gain[i] > max_factor) {
+      status[i] = 2;
+    } else if (res_limit >= (T)0.0 && gain[i] > res_limit) {
+      status[i] = 3;
+    } else {
+      atomicExch(any_active, 1);
+    }
+  }
+  if (status[i] != 0) {
+    completion_round[i] = round;
+  }
+}
+
+template <typename T>
+__global__ void kernelPreparePerVectorAttempt(
+    const int batch, const bool first, const bool worst_case, const bool scalar_nm, const T *nm,
+    T *scale, T *gain, const int *status, int *clipped) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= batch || status[i] != 0) {
+    return;
+  }
+  if (first) {
+    gain[i] = (T)1.0;
+    scale[i] = nm ? nm[scalar_nm ? 0 : i] : (T)1.0;
+  } else if (worst_case) {
+    // IterativeWorstCase changes NM on the first retry, as in legacy.
+    gain[i] = (T)1.0;
+    scale[i] = nm[i];
+  } else {
+    gain[i] *= (T)2.0;
+    scale[i] *= (T)2.0;
+  }
+  clipped[i] = 0;
+}
+
 /*********************************************************************************/
 /* Input management with bound management*/
 template <typename T, typename InputIteratorT>
@@ -340,7 +390,8 @@ __global__ void kernelInputBoundManagementBatch(
     const bool sto_round,
     const T inp_noise_std,
     const T asymmetry,
-    curandState *random_states) {
+    curandState *random_states,
+    const int *completed = nullptr) {
 
   const bool trans = trans_in;
   const size_t total_size = size * m_batch;
@@ -355,6 +406,10 @@ __global__ void kernelInputBoundManagementBatch(
       total_size, value,
 
       size_t sidx = trans ? (idx % m_batch) : (idx / size);
+      if (completed && completed[sidx] != 0) {
+        output[idx] = (T)0.0;
+        continue;
+      }
       T svalue = scale_values[sidx];
 
       APPLY_INPUT_NOISE_MANAGMENT(svalue);
@@ -547,7 +602,8 @@ __global__ void kernelOutputBoundManagementBatch(
     const T out_scale,
     const bool bm_test_negative_bound,
     const T asymmetry,
-    curandState *random_states) {
+    curandState *random_states,
+    const int *completed = nullptr) {
 
   const bool trans = trans_in;
   const T std = out_noise;
@@ -566,6 +622,9 @@ __global__ void kernelOutputBoundManagementBatch(
       total_size, value * osc,
 
       size_t sidx = trans ? (idx % m_batch) : (idx / size);
+      if (completed && completed[sidx] != 0) {
+        continue;
+      }
       T local_scale = scale_values[sidx];
 
       ADD_NOISE;
@@ -576,12 +635,20 @@ __global__ void kernelOutputBoundManagementBatch(
 
       if (value > bu) {
         value = bu;
-        exceeded_values_out[sidx] = 1;
+        if (completed) {
+          atomicAdd(&exceeded_values_out[sidx], 1);
+        } else {
+          exceeded_values_out[sidx] = 1;
+        }
         exceeded++;
       } if (value < bl) {
         value = bl;
         if (test_neg) {
-          exceeded_values_out[sidx] = 1;
+          if (completed) {
+            atomicAdd(&exceeded_values_out[sidx], 1);
+          } else {
+            exceeded_values_out[sidx] = 1;
+          }
           exceeded++;
         }
       }
@@ -675,6 +742,7 @@ void InputOutputManager<T>::initWithInput(
 
   // save for apply
   io_ = &io;
+  per_vector_bm_ = io.bm_per_vector;
   temp_trans_ = input_trans;
   temp_m_batch_ = m_batch;
   temp_out_scale_ = add_out_scale * io.out_scale;
@@ -700,6 +768,28 @@ void InputOutputManager<T>::initWithInput(
   }
   temp_input_applied_ = context_->template getSharedBuffer<T>(RPU_BUFFER_IN, input_elements);
   temp_output_applied_ = context_->template getSharedBuffer<T>(RPU_BUFFER_OUT, output_elements);
+
+  if (per_vector_bm_ && !io.isPerfect() && io.bound_management != BoundManagementType::None) {
+    if (io.bound_management != BoundManagementType::Iterative &&
+        io.bound_management != BoundManagementType::IterativeWorstCase) {
+      RPU_FATAL("Per-vector BM requires iterative bound management");
+    }
+    if (io.mv_type != AnalogMVType::OnePass && io.mv_type != AnalogMVType::PosNegSeparate) {
+      RPU_FATAL("Per-vector BM supports OnePass and PosNegSeparate MVMs");
+    }
+    if (per_vector_buffer_batch_ < m_batch) {
+      per_vector_buffer_batch_ = m_batch;
+      dev_bm_gain_ = RPU::make_unique<CudaArray<T>>(context_, m_batch);
+      dev_bm_output_ = RPU::make_unique<CudaArray<T>>(context_, output_elements);
+      dev_bm_status_ = RPU::make_unique<CudaArray<int>>(context_, m_batch);
+      dev_bm_failures_ = RPU::make_unique<CudaArray<int>>(context_, m_batch);
+      dev_bm_completion_round_ = RPU::make_unique<CudaArray<int>>(context_, m_batch);
+    }
+    dev_bm_status_->setConst(0);
+    dev_bm_failures_->setConst(0);
+    dev_bm_completion_round_->setConst(0);
+    dev_bound_exceeded_->setConst(0);
+  }
 
   // noise management
   this->noise_manager_->compute(dev_input, io.noise_management, io, m_batch, input_trans, is_test);
@@ -752,6 +842,30 @@ void InputOutputManager<T>::applyToInputWithBoundManagement(InputIteratorT dev_i
   }
 
   T *nm_scale_values = noise_manager_->getScaleValues();
+
+  if (per_vector_bm_) {
+    const int blocks = context_->getNBlocks(m_batch, nthreads_);
+    kernelPreparePerVectorAttempt<<<blocks, nthreads_, 0, s>>>(
+        m_batch, bound_management_round_ == 1,
+        bound_management_round_ == 2 &&
+            io_->bound_management == BoundManagementType::IterativeWorstCase,
+        io_->noise_management == NoiseManagementType::AverageAbsMaxSingleValue ||
+            io_->noise_management == NoiseManagementType::AbsMaxSingleValue,
+        io_->noise_management != NoiseManagementType::None ||
+                (bound_management_round_ > 1 &&
+                 io_->bound_management == BoundManagementType::IterativeWorstCase)
+            ? nm_scale_values : nullptr,
+        dev_scale_values_->getData(), dev_bm_gain_->getData(), dev_bm_status_->getData(),
+        dev_bound_exceeded_->getData());
+    dev_any_exceeded_->setConst(0);
+    int nblocks = getInBlocksBatch(m_batch);
+    kernelInputBoundManagementBatch<<<nblocks, nthreads_, 0, s>>>(
+        temp_input_applied_, dev_input, in_size, m_batch, temp_trans_, dev_scale_values_->getData(),
+        -io_->inp_bound, io_->inp_bound, io_->inp_res, io_->inp_sto_round, io_->inp_noise,
+        io_->inp_asymmetry, context_->getRandomStates(MIN(nblocks * nthreads_, m_batch * input_size)),
+        dev_bm_status_->getData());
+    return;
+  }
 
   if (m_batch == RPU_IO_USE_SINGLE_BATCH_VERSION) {
     int nblocks_im = getInBlocks();
@@ -858,6 +972,33 @@ bool InputOutputManager<T>::applyToOutputWithBoundManagement(
   const size_t output_size = RPU::cuda::checkedPositiveSize(out_size_, "output-bound size");
   int nblocks_om_batch = getOutBlocksBatch(m_batch);
 
+  if (per_vector_bm_) {
+    // Always stage independently of shared MVM scratch and output iterators.
+    // Completed rows are skipped before noise, ADC, flags, and writes.
+    kernelOutputBoundManagementBatch<<<nblocks_om_batch, nthreads_, 0, s>>>(
+        dev_bm_output_->getData(), temp_output_applied_, out_size_, m_batch, out_trans,
+        dev_scale_values_->getData(), dev_bound_exceeded_->getData(),
+        dev_any_exceeded_->getData(), with_out_noise ? io_->out_noise : (T)0.0,
+        -io_->out_bound, io_->out_bound, io_->out_res, io_->out_sto_round,
+        temp_out_scale_, io_->bm_test_negative_bound, io_->out_asymmetry,
+        context_->getRandomStates(MIN(nblocks_om_batch * nthreads_, output_size * m_batch)),
+        dev_bm_status_->getData());
+    dev_any_exceeded_->setConst(0);
+    kernelFinishPerVectorAttempt<<<context_->getNBlocks(m_batch, nthreads_), nthreads_, 0, s>>>(
+        m_batch, bound_management_round_, dev_bound_exceeded_->getData(),
+        dev_bm_status_->getData(), dev_bm_failures_->getData(),
+        dev_bm_completion_round_->getData(), dev_bm_gain_->getData(), (T)io_->max_bm_factor,
+        io_->inp_res > (T)0.0 ? io_->max_bm_res / io_->inp_res : (T)-1.0,
+        dev_any_exceeded_->getData());
+    dev_any_exceeded_->copyTo(h_exceeded_);
+    if (*h_exceeded_ != 0) {
+      return false;
+    }
+    RPU::math::copyWithIterator(
+        context_, dev_output, dev_bm_output_->getDataConst(), m_batch * output_size);
+    return true;
+  }
+
   // actual bound management
   if (m_batch == RPU_IO_USE_SINGLE_BATCH_VERSION) {
     int nblocks_om = getOutBlocks();
@@ -948,6 +1089,23 @@ void InputOutputManager<T>::dumpExtra(RPU::state_t &extra, const std::string pre
 
   noise_manager_->dumpExtra(state, "noise_manager");
   // output_maximizer_->dumpExtra(state, "output_maximizer");
+
+  if (per_vector_bm_ && dev_bm_gain_ && io_ &&
+      !io_->isPerfect() && io_->bound_management != BoundManagementType::None) {
+    // Diagnostics only: these fields do not resume an in-flight read.
+    RPU::insert(state, "bm_rounds", bound_management_round_);
+    RPU::insert(state, "bm_batch", temp_m_batch_);
+    RPU::insert(state, "bm_gain", dev_bm_gain_);
+    RPU::insert(state, "bm_scale", dev_scale_values_);
+    RPU::insert(state, "bm_status", dev_bm_status_);
+    RPU::insert(state, "bm_failures", dev_bm_failures_);
+    RPU::insert(state, "bm_completion_round", dev_bm_completion_round_);
+    RPU::insert(state, "bm_final_clipped_coordinates", dev_bound_exceeded_);
+    for (const auto *key : {"bm_gain", "bm_scale", "bm_status", "bm_failures",
+                            "bm_completion_round", "bm_final_clipped_coordinates"}) {
+      state[key].resize(temp_m_batch_);
+    }
+  }
 
   // will not handle buffers in to store data between applyToInput and applyToOutput
   RPU::insertWithPrefix(extra, state, prefix);

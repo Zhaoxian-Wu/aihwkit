@@ -14,7 +14,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ## [1.2.0] - 2026/10/21
 
-### Added 
+### Added
 
 * Add opt-in lazy hidden-state storage and compact checkpoints for ConstantStep and LinearStep training tiles, with explicit operation contracts and AnalogContext residual recovery.
 * Define data attribution for AnalogContext with read-only protection [(\#765)](https://github.com/IBM/aihwkit/pull/765)

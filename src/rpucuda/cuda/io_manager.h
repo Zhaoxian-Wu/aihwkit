@@ -132,6 +132,14 @@ private:
   T reduction_due_to_bound_management_ = 0;
   T bound_management_factor_ = 2.0;
   int bound_management_round_ = 0;
+  bool per_vector_bm_ = false;
+  int per_vector_buffer_batch_ = 0;
+  // Transient read state. Status: 0 active, 1 success, 2 factor limit, 3 resolution limit.
+  std::unique_ptr<CudaArray<T>> dev_bm_gain_ = nullptr;
+  std::unique_ptr<CudaArray<T>> dev_bm_output_ = nullptr;
+  std::unique_ptr<CudaArray<int>> dev_bm_status_ = nullptr;
+  std::unique_ptr<CudaArray<int>> dev_bm_failures_ = nullptr;
+  std::unique_ptr<CudaArray<int>> dev_bm_completion_round_ = nullptr;
   int *h_exceeded_ = nullptr;
 
   int nthreads_ = 0;

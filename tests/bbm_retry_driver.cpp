@@ -1,0 +1,142 @@
+/** (C) Copyright 2026 IBM. All Rights Reserved.
+ * Licensed under the MIT license. See LICENSE file in the project root for details.
+ * Deterministic IO-manager regression driver, built by report/.../build_driver.py.
+ */
+#include "io_manager.h"
+#include <iostream>
+#include <stdexcept>
+
+using namespace RPU;
+
+static void check(bool condition, const char *message) {
+  if (!condition) {
+    throw std::runtime_error(message);
+  }
+}
+
+// The same driver compiles on the unchanged baseline, where enabling the new
+// strategy is a no-op and the output assertions reproduce the legacy failure.
+template <typename IO>
+auto enablePerVector(IO &io, int) -> decltype(io.bm_per_vector = true, bool()) {
+  io.bm_per_vector = true;
+  return true;
+}
+template <typename IO> bool enablePerVector(IO &, ...) { return false; }
+
+int run() {
+  CudaContext context(0, false);
+  InputOutputManager<float> iom(&context, 1, 1);
+  IOMetaParameter<float> io;
+  bool per_vector = enablePerVector(io, 0);
+  io.bound_management = BoundManagementType::Iterative;
+  io.noise_management = NoiseManagementType::AbsMax;
+  io.inp_res = io.out_res = io.out_noise = 0;
+  io.out_bound = 1;
+  const float inputs[] = {1, 1, 1};
+  CudaArray<float> input(&context, 3, inputs), output(&context, 3);
+  output.setConst(-99);
+  iom.initWithInput(input.getDataConst(), io, 1, 3);
+  // Row 0 passes once. Inject late clipping into it at round 10; row 1
+  // really needs ten retries. Row 2 first fails at round 1, then succeeds.
+  for (int round = 1; round <= 11; ++round) {
+    iom.applyToInput(input.getDataConst());
+    float raw[] = {round <= 9 ? .25f : 2.f, round <= 10 ? 2.f : .5f,
+                   round == 1 ? 2.f : .375f};
+    CUDA_CALL(cudaMemcpyAsync(iom.getOutBuffer(), raw, sizeof(raw), cudaMemcpyHostToDevice,
+                              context.getStream()));
+    bool done = iom.applyToOutput(output.getData());
+    check(done == (round == 11), "unexpected global termination");
+    float published[3];
+    output.copyTo(published);
+    if (!done && per_vector) {
+      check(published[0] == -99, "an intermediate attempt was published");
+    }
+  }
+  float published[3];
+  output.copyTo(published);
+  check(published[0] == .25f, "completed row overwritten by a later attempt");
+  check(published[1] == 512.f, "difficult row has the wrong restored gain");
+  check(published[2] == .75f, "one failure did not produce gain two");
+  state_t state;
+  iom.dumpExtra(state, "io");
+  check(state.at("io.bm_gain") == std::vector<double>({1, 1024, 2}), "wrong gains");
+  check(state.at("io.bm_failures") == std::vector<double>({0, 10, 1}), "wrong failures");
+  check(state.at("io.bm_status") == std::vector<double>({1, 1, 1}), "wrong status");
+  check(state.at("io.bm_completion_round") == std::vector<double>({1, 11, 2}),
+        "wrong completion rounds");
+  for (const auto &entry : state) {
+    if (entry.first.find("io.bm_") == 0) {
+      std::cout << entry.first << ':';
+      for (double v : entry.second) { std::cout << ' ' << v; }
+      std::cout << '\n';
+    }
+  }
+  iom.releaseBuffer();
+  std::cout << "PASS: completed vectors ignore injected late first hits\n";
+  return 0;
+}
+
+static void checkLayouts() {
+  for (bool in_trans : {false, true}) {
+    for (bool out_trans : {false, true}) {
+      CudaContext context(0, false);
+      InputOutputManager<float> iom(&context, 2, 2);
+      IOMetaParameter<float> io;
+      enablePerVector(io, 0);
+      io.bound_management = BoundManagementType::Iterative;
+      io.noise_management = NoiseManagementType::AbsMax;
+      io.inp_res = io.out_res = io.out_noise = 0;
+      io.out_bound = 1;
+      float x[6];
+      for (int b = 0; b < 3; ++b) {
+        x[in_trans ? b : b * 2] = 1;
+        x[in_trans ? b + 3 : b * 2 + 1] = 0;
+      }
+      CudaArray<float> input(&context, 6, x), output(&context, 6);
+      iom.initWithInput(input.getDataConst(), io, 2, 3, in_trans);
+      for (int round = 1; round <= 3; ++round) {
+        iom.applyToInput(input.getDataConst());
+        float applied[6];
+        iom.copyTempArrayToHost(applied);
+        const float expected_input[] = {round == 1 ? 1.f : 0.f,
+                                       round == 1 ? 1.f : round == 2 ? .5f : .25f,
+                                       round == 1 ? 1.f : round == 2 ? .5f : 0.f};
+        for (int b = 0; b < 3; ++b) {
+          check(applied[in_trans ? b : b * 2] == expected_input[b],
+                "wrong active input scale or completed row mask");
+        }
+        const float first[] = {.25f, round < 3 ? 2.f : .5f, round == 1 ? 2.f : .375f};
+        float raw[6];
+        for (int b = 0; b < 3; ++b) {
+          raw[out_trans ? b : b * 2] = first[b];
+          raw[out_trans ? b + 3 : b * 2 + 1] = first[b] / 2;
+        }
+        CUDA_CALL(cudaMemcpyAsync(iom.getOutBuffer(), raw, sizeof(raw), cudaMemcpyHostToDevice,
+                                  context.getStream()));
+        check(iom.applyToOutput(output.getData(), out_trans) == (round == 3),
+              "wrong layout retry termination");
+      }
+      float y[6];
+      output.copyTo(y);
+      const float expected[] = {.25f, 2.f, .75f};
+      for (int b = 0; b < 3; ++b) {
+        check(y[out_trans ? b : b * 2] == expected[b], "wrong transposed frozen result");
+        check(y[out_trans ? b + 3 : b * 2 + 1] == expected[b] / 2,
+              "wrong transposed second coordinate");
+      }
+      iom.releaseBuffer();
+    }
+  }
+  std::cout << "PASS: four independent native input/output layouts\n";
+}
+
+int main() {
+  try {
+    run();
+    checkLayouts();
+    return 0;
+  } catch (const std::exception &error) {
+    std::cerr << "AssertionError: " << error.what() << '\n';
+    return 1;
+  }
+}
