@@ -19,8 +19,8 @@ from aihwkit.simulator.parameters.base import RPUConfigGeneric
 from aihwkit.simulator.rpu_base import cuda, tiles
 from aihwkit.simulator.tiles.base import SimulatorTileWrapper
 from aihwkit.exceptions import ArgumentError
+from aihwkit.simulator.parameters.hidden_state import HiddenStateParameter
 from aihwkit.optim.context import AnalogContext
-
 
 if cuda.is_compiled():
     MAP_TILE_CLASS_TO_CUDA = {
@@ -169,17 +169,15 @@ class RPUCudaSimulatorTileWrapper(SimulatorTileWrapper):
                 self.tile = MAP_TILE_CLASS_TO_CUDA[self.tile.__class__](self.tile)
                 # CPU shared tensor is no longer valid for the new CUDA tile.
                 self._shared_weight_tensor = None
-                self.analog_ctx._replace_raw_data(self.tile.get_weights().cuda(device))
-                self.analog_ctx.reset(self)  # type: ignore
-                # Re-establish shared weight binding for the new CUDA tile,
-                # but only when not using the shared_weights DDP path. When
-                # shared_weights is set, ensure_shared_weights() (called on
-                # the first forward) handles populating dev_weights_ from
-                # self.shared_weights.data — calling _bind_shared_weights()
-                # here would set shared_weights_if_=True prematurely and
-                # prevent that population step from running.
                 if self.shared_weights is None:
                     self._bind_shared_weights()
+                    self.analog_ctx._replace_raw_data(self._get_tile_weights_ref())
+                else:
+                    self.analog_ctx._replace_raw_data(self.tile.get_weights().cuda(device))
+                self.analog_ctx.reset(self)  # type: ignore
+                # The shared_weights DDP path binds on its first forward;
+                # binding here would replace the internal weights too early.
+                if self.shared_weights is None:
                     self._sync_analog_ctx_weights()
 
             if self.shared_weights is not None:
@@ -493,7 +491,10 @@ class RPUCudaSimulatorTileWrapper(SimulatorTileWrapper):
             not be performed.
         """
 
-        if self.rpu_config.device.requires_diffusion():
+        forbidden = getattr(
+            self, "_hidden_state_policy", HiddenStateParameter()
+        ).forbidden_operations
+        if self.rpu_config.device.requires_diffusion() and "diffusion" not in forbidden:
             self.tile.diffuse_weights()
-        if self.rpu_config.device.requires_decay():
+        if self.rpu_config.device.requires_decay() and "decay" not in forbidden:
             self.tile.decay_weights()

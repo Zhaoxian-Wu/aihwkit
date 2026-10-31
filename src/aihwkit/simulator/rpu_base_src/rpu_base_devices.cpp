@@ -536,7 +536,9 @@ template <typename T> void declare_rpu_devices(py::module &m, std::string type_n
   py::class_<AbstractParam, PyAbstractParam, RPU::SimpleMetaParameter<T>>(
       m, NAME("AbstractResistiveDeviceParameter"))
       .def(py::init<>())
-      .def_readwrite("construction_seed", &AbstractParam::construction_seed);
+      .def_readwrite("construction_seed", &AbstractParam::construction_seed)
+      .def_readwrite("lazy_hidden_state", &AbstractParam::lazy_hidden_state)
+      .def_readwrite("forbidden_operations", &AbstractParam::forbidden_operations);
 
   py::class_<PulsedBaseParam, PyPulsedBaseParam, AbstractParam>(
       m, NAME("PulsedBaseResistiveDeviceParameter"))

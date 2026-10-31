@@ -18,6 +18,7 @@ from torch import dtype as torch_dtype
 from torch import device as torch_device
 
 from aihwkit.exceptions import TileModuleError
+from aihwkit.simulator.parameters.enums import AnalogContextDataViewMode
 from aihwkit.simulator.tiles.base import AnalogTileStateNames, BaseTile, TileModuleBase
 from aihwkit.optim.context import AnalogContext
 from aihwkit.simulator.parameters.base import RPUConfigBase
@@ -261,6 +262,22 @@ class TileModule(Module, TileModuleBase):
         analog_state_name = TileModule.get_analog_state_name(prefix)
         analog_state = analog_tile.get_analog_state()
         state_dict[analog_state_name] = analog_state
+        if analog_tile._compact_hidden_state_enabled():
+            state_dict.pop(prefix + AnalogTileStateNames.CONTEXT, None)
+
+    def _save_to_state_dict(self, destination: Dict, prefix: str, keep_vars: bool) -> None:
+        """Avoid materializing a public context view for compact checkpoints."""
+        if not self._compact_hidden_state_enabled():
+            super()._save_to_state_dict(destination, prefix, keep_vars)
+            return
+        for name, parameter in self._parameters.items():
+            if parameter is not None and name != AnalogTileStateNames.CONTEXT:
+                destination[prefix + name] = parameter if keep_vars else parameter.detach()
+        for name, buffer in self._buffers.items():
+            if buffer is not None and name not in self._non_persistent_buffers_set:
+                destination[prefix + name] = buffer if keep_vars else buffer.detach()
+        if type(self).get_extra_state is not Module.get_extra_state:
+            destination[prefix + "_extra_state"] = self.get_extra_state()
 
     def state_dict(  # pylint: disable=arguments-differ
         self, destination: Dict, prefix: str = "", keep_vars: bool = False
@@ -325,9 +342,8 @@ class TileModule(Module, TileModuleBase):
         # pylint: disable=unused-argument
         missing_keys, unexpected_keys = incompatible_keys
         for key in missing_keys.copy():
-            if (
-                AnalogTileStateNames.SHARED_WEIGHTS in key
-                or key.endswith(AnalogTileStateNames.CONTEXT)
+            if AnalogTileStateNames.SHARED_WEIGHTS in key or key.endswith(
+                AnalogTileStateNames.CONTEXT
             ):
                 missing_keys.remove(key)
         for key in unexpected_keys.copy():
@@ -415,7 +431,9 @@ class TileModule(Module, TileModuleBase):
         # The analog state restores analog_ctx explicitly. Letting PyTorch
         # copy the registered Parameter afterwards is redundant and would
         # look like a direct user write to the logical read-only context.
-        state_dict.pop(prefix + AnalogTileStateNames.CONTEXT, None)
+        legacy_context = state_dict.pop(prefix + AnalogTileStateNames.CONTEXT, None)
+        previous_mode = analog_tile.analog_ctx.data_view_mode
+        preserve_legacy = analog_tile._compact_hidden_state_enabled()
 
         analog_state = state_dict.pop(analog_state_name).copy()
         if not analog_tile.load_rpu_config:
@@ -424,4 +442,14 @@ class TileModule(Module, TileModuleBase):
                 raise TileModuleError(msg)
 
             analog_state["rpu_config"] = analog_tile.rpu_config
+        legacy_mode_missing = AnalogTileStateNames.CONTEXT_MODE not in analog_state
+        if (
+            legacy_mode_missing
+            and legacy_context is not None
+            and (preserve_legacy or previous_mode == AnalogContextDataViewMode.BUFFER)
+        ):
+            analog_state[AnalogTileStateNames.LEGACY_CONTEXT] = legacy_context
         analog_tile.__setstate__(analog_state)
+        if legacy_mode_missing and previous_mode == AnalogContextDataViewMode.BUFFER:
+            if analog_tile.analog_legacy_context is not None:
+                analog_tile.restore_legacy_context_buffer()

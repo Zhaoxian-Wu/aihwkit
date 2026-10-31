@@ -25,6 +25,7 @@ public:
   virtual void clipWeights(T *dev_weights, T clip) = 0;
   virtual void resetCols(T *dev_weights, int start_col, int n_cols, T reset_prob) = 0;
 
+  virtual std::unordered_map<std::string, size_t> getHiddenStateCudaBytes() const { return {}; }
   virtual std::vector<T> getHiddenWeights() const = 0;
   virtual void applyWeightUpdate(T *dev_weights, T *dw_and_current_weight_out) = 0;
   virtual AbstractRPUDeviceMetaParameter<T> &getPar() const = 0;

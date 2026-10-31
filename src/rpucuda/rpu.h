@@ -7,6 +7,7 @@
 #pragma once
 
 #include "rng.h"
+#include "hidden_state.h"
 #include "weight_clipper.h"
 #include "weight_drifter.h"
 #include "weight_modifier.h"
@@ -318,6 +319,24 @@ public:
      which usually are drawn during instantiation of the RPU object
      based on parameters defining their probabilty distributions. */
   virtual void getDeviceParameterNames(std::vector<std::string> &names) const { names.clear(); };
+  virtual std::unordered_map<std::string, size_t> getHiddenStateCudaBytes() const {
+    std::vector<std::string> names; getDeviceParameterNames(names);
+    std::unordered_map<std::string, size_t> result;
+    for (const auto &name : names) { result[name] = 0; }
+    return result;
+  }
+  virtual std::vector<HiddenStateInfo<T>> getDeviceParameterStorage() const {
+    std::vector<std::string> names; getDeviceParameterNames(names);
+    return std::vector<HiddenStateInfo<T>>(names.size(),
+        {HiddenStateKind::Dense, (T)0, sizeof(T) * (size_t)this->getDSize() * this->getXSize()});
+  }
+  virtual void setDeviceParameterConstants(const std::vector<HiddenStateInfo<T>> &state) {
+    for (const auto &field : state) {
+      if (field.kind != HiddenStateKind::Dense) {
+        throw std::runtime_error("Compact constants unsupported by this device");
+      }
+    }
+  }
   virtual void getDeviceParameter(std::vector<T *> &data_ptrs) {};
   virtual void setDeviceParameter(const std::vector<T *> &data_ptrs) {};
 

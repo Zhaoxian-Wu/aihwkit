@@ -138,6 +138,9 @@ public:
   }
 
   bool isPulsedDevice() const override { return true; };
+  virtual bool hasInfiniteGranularityUpdate() const { return weight_granularity_ <= (T)0.0; };
+  virtual bool hasPulsedUpdate() const { return weight_granularity_ > (T)0.0; };
+  virtual T getPulsedUpdateWeight() const { return hasPulsedUpdate() ? (T)1.0 : (T)0.0; };
   PulsedRPUDeviceBase<T> *clone() const override { RPU_FATAL("Needs implementation"); };
 
   void
@@ -150,6 +153,16 @@ public:
   };
   virtual void doDenseUpdate(T **weights, int *coincidences, RNG<T> *rng) {
     RPU_FATAL("Dense update not available for this device!");
+  };
+  virtual void doInfiniteGranularityUpdate(
+      T **weights,
+      const T *x_input,
+      int x_inc,
+      const T *d_input,
+      int d_inc,
+      T learning_rate,
+      RNG<T> *rng) {
+    RPU_FATAL("Infinite granularity update not available for this device!");
   };
   // for Meta-devices [like vector/transfer]: called once before each update starts
   virtual void initUpdateCycle(
@@ -251,6 +264,12 @@ public:
 
   PulsedRPUDevice<T> *clone() const override { RPU_FATAL("Needs implementation"); };
 
+  std::vector<HiddenStateInfo<T>> getDPStorage() const override;
+  void setDPConstants(const std::vector<HiddenStateInfo<T>> &state) override;
+  const HiddenField<T> &decayField() const { return w_decay_scale_; }
+  const HiddenField<T> &diffusionField() const { return w_diffusion_rate_; }
+  const HiddenField<T> &resetField() const { return w_reset_bias_; }
+  const HiddenField<T> &persistentField() const { return w_persistent_; }
   void getDPNames(std::vector<std::string> &names) const override;
   void getDeviceParameter(T **weights, std::vector<T *> &data_ptrs) override;
   void setDeviceParameter(T **out_weights, const std::vector<T *> &data_ptrs) override;
@@ -275,6 +294,16 @@ public:
      will be re-drawn with noise (even if they were not
      e.g. clipped) */
 
+  void doInfiniteGranularityUpdate(
+      T **weights,
+      const T *x_input,
+      int x_inc,
+      const T *d_input,
+      int d_inc,
+      T learning_rate,
+      RNG<T> *rng)
+      override;
+
   void decayWeights(T **weights, bool bias_no_decay) override;
   void decayWeights(T **weights, T alpha, bool bias_no_decay) override;
   void driftWeights(T **weights, T time_since_last_call, RNG<T> &rng) override;
@@ -296,10 +325,10 @@ protected:
   T **w_min_bound_ = nullptr;
   T **w_scale_up_ = nullptr;
   T **w_scale_down_ = nullptr;
-  T **w_decay_scale_ = nullptr;
-  T **w_diffusion_rate_ = nullptr;
-  T **w_reset_bias_ = nullptr;
-  T **w_persistent_ = nullptr;
+  HiddenField<T> w_decay_scale_;
+  HiddenField<T> w_diffusion_rate_;
+  HiddenField<T> w_reset_bias_;
+  HiddenField<T> w_persistent_;
 
   RealWorldRNG<T> write_noise_rng_{0};
   virtual void applyUpdateWriteNoise(T **weights);
@@ -471,6 +500,21 @@ public:                                                                         
     for (int i_c = 0; i_c < ac; i_c++) {                                                           \
       BODY;                                                                                        \
     }                                                                                              \
+  }
+
+// Macro for infinite-granularity (IG) update inner j-loop.
+// Computes G = d_val * x_input[j], derives sign and abs_G_lr = lr * |G|.
+// BODY should scale device params by abs_G_lr and call update_once with dw_min_std=0.
+#define IG_UPDATE_W_LOOP_INNER(BODY)                                                                 \
+  PRAGMA_SIMD                                                                                        \
+  for (int j = 0; j < this->x_size_; j++) {                                                          \
+    T G = d_val * x_input[j * x_inc];                                                                \
+    if (G == (T)0.0) {                                                                               \
+      continue;                                                                                      \
+    }                                                                                                \
+    int sign = (G > (T)0.0) ? 1 : -1;                                                                \
+    T abs_G_lr = learning_rate * ((G > (T)0.0) ? G : -G);                                             \
+    { BODY; }                                                                                        \
   }
 
 } // namespace RPU

@@ -27,7 +27,7 @@ PulsedRPUDeviceCuda<T>::PulsedRPUDeviceCuda(CudaContextPtr c, int x_size, int d_
 template <typename T> void PulsedRPUDeviceCuda<T>::initialize() {
 
   dev_4params_ = RPU::make_unique<CudaArray<param_t>>(this->context_, 4 * this->size_);
-  dev_decay_scale_ = RPU::make_unique<CudaArray<T>>(this->context_, this->size_);
+  dev_decay_scale_ = nullptr;
   dev_diffusion_rate_ = nullptr; // on the fly
   dev_reset_bias_ = nullptr;
   dev_persistent_weights_ = nullptr;
@@ -43,7 +43,11 @@ PulsedRPUDeviceCuda<T>::PulsedRPUDeviceCuda(const PulsedRPUDeviceCuda<T> &other)
   initialize();
 
   dev_4params_->assign(*other.dev_4params_);
-  dev_decay_scale_->assign(*other.dev_decay_scale_);
+  decay_scalar_ = other.decay_scalar_; reset_scalar_ = other.reset_scalar_;
+  if (other.dev_decay_scale_) {
+    dev_decay_scale_ = RPU::make_unique<CudaArray<T>>(this->context_, this->size_);
+    dev_decay_scale_->assign(*other.dev_decay_scale_);
+  }
 
   if (other.dev_diffusion_rate_ != nullptr) {
     dev_diffusion_rate_ = RPU::make_unique<CudaArray<T>>(this->context_, this->size_);
@@ -89,6 +93,7 @@ PulsedRPUDeviceCuda<T> &PulsedRPUDeviceCuda<T>::operator=(PulsedRPUDeviceCuda<T>
   dev_diffusion_rate_ = std::move(other.dev_diffusion_rate_);
   dev_reset_bias_ = std::move(other.dev_reset_bias_);
   dev_decay_scale_ = std::move(other.dev_decay_scale_);
+  decay_scalar_ = other.decay_scalar_; reset_scalar_ = other.reset_scalar_;
   dev_persistent_weights_ = std::move(other.dev_persistent_weights_);
   dev_pos_pulse_counter_ = std::move(other.dev_pos_pulse_counter_);
   dev_neg_pulse_counter_ = std::move(other.dev_neg_pulse_counter_);
@@ -137,84 +142,54 @@ void PulsedRPUDeviceCuda<T>::copyParametersFrom(const PulsedRPUDevice<T> &rpu_de
   T *su = rpu_device.getScaleUp()[0];
   T *sd = rpu_device.getScaleDown()[0];
 
-  // copy RPU to device variables
-  param_t *tmp = new param_t[4 * size];
-  T *tmp_ds = new T[size];
-  T *tmp_df = new T[size];
-  T *tmp_rb = new T[size];
-  T *tmp_pw = new T[size];
-
-  T *ds = rpu_device.getDecayScale()[0];
-  T *df = rpu_device.getDiffusionRate()[0];
-  T *rb = rpu_device.getResetBias()[0];
-  T *pw = rpu_device.getPersistentWeights()[0];
-  bool with_diffusion = false;
-  bool with_reset_bias = false;
-
+  // Required update arrays retain the packed hot-path layout.
+  std::vector<param_t> tmp(4 * size);
   for (int i = 0; i < d_size; ++i) {
     for (int j = 0; j < x_size; ++j) {
-
-      int l_t = j * (d_size) + i;
-      int l = i * (x_size) + j;
-      // transposed: col major required by cuBLAS .. linear arangement
-      int k = j * (d_size * 4) + 4 * i;
-      tmp[k] = mn[l];
-      tmp[k + 1] = sd[l];
-      tmp[k + 2] = mx[l];
-      tmp[k + 3] = su[l];
-
-      tmp_ds[l_t] = ds[l];
-      tmp_df[l_t] = df[l];
-      tmp_rb[l_t] = rb[l];
-      tmp_pw[l_t] = pw[l];
-
-      if (df[l] != (T)0.0) {
-        with_diffusion = true;
-      }
-      if (rb[l] != (T)0.0) {
-        with_reset_bias = true;
-      }
+      const int l = i * x_size + j, k = j * (d_size * 4) + 4 * i;
+      tmp[k] = mn[l]; tmp[k + 1] = sd[l]; tmp[k + 2] = mx[l]; tmp[k + 3] = su[l];
     }
   }
-
-  dev_4params_->assign(tmp);
-  dev_decay_scale_->assign(tmp_ds);
-
-  // other parameters (on the fly)
-  if (with_diffusion) {
-    if (dev_diffusion_rate_ == nullptr) {
-      dev_diffusion_rate_ = RPU::make_unique<CudaArray<T>>(this->context_, size);
+  dev_4params_->assign(tmp.data());
+  auto copy_optional = [&](const HiddenField<T> &field, std::unique_ptr<CudaArray<T>> &target,
+                           bool constant_supported, bool skip_zeros, T &scalar) {
+    auto info = field.info();
+    if (info.kind == HiddenStateKind::Forbidden) { target = nullptr; return; }
+    scalar = info.value;
+    if (info.kind == HiddenStateKind::Constant &&
+        (constant_supported || (skip_zeros && info.value == (T)0))) {
+      target = nullptr; return;
     }
-    dev_diffusion_rate_->assign(tmp_df);
-  } else {
-    dev_diffusion_rate_ = nullptr;
-  }
-
-  if (with_reset_bias) {
-    if (dev_reset_bias_ == nullptr) {
-      dev_reset_bias_ = RPU::make_unique<CudaArray<T>>(this->context_, size);
+    std::vector<T> host(size);
+    for (int i = 0; i < d_size; ++i) {
+      for (int j = 0; j < x_size; ++j) { host[j * d_size + i] = field.value(i * x_size + j); }
     }
-    dev_reset_bias_->assign(tmp_rb);
-  } else {
-    dev_reset_bias_ = nullptr;
+    if (skip_zeros && std::all_of(host.begin(), host.end(), [](T x) { return x == (T)0; })) {
+      target = nullptr; return;
+    }
+    if (!target) { target = RPU::make_unique<CudaArray<T>>(this->context_, size); }
+    target->assign(host.data());
+  };
+  T ignored = (T)0;
+  // Only the neutral decay constant uses the scalar kernel. Other imported
+  // constants use the legacy dense arithmetic to retain exact rounding/signs.
+  copy_optional(rpu_device.decayField(), dev_decay_scale_,
+      rpu_device.decayField().info().value == (T)1, false, decay_scalar_);
+  copy_optional(rpu_device.diffusionField(), dev_diffusion_rate_, false, true, ignored);
+  copy_optional(rpu_device.resetField(), dev_reset_bias_, true, true, reset_scalar_);
+  // Reset and legacy dense decay kernels accept a bias pointer. Keep a nonzero
+  // scalar bias available to either allowed consumer, even when reset is forbidden.
+  if (!dev_reset_bias_ && reset_scalar_ != (T)0 &&
+      (!(getPar().forbidden_operations & 8) ||
+       (dev_decay_scale_ && !(getPar().forbidden_operations & 1)))) {
+    std::vector<T> host(size, reset_scalar_);
+    dev_reset_bias_ = RPU::make_unique<CudaArray<T>>(this->context_, size);
+    dev_reset_bias_->assign(host.data());
   }
-
   if (getPar().usesPersistentWeight()) {
-    if (dev_persistent_weights_ == nullptr) {
-      dev_persistent_weights_ = RPU::make_unique<CudaArray<T>>(this->context_, size);
-    }
-    dev_persistent_weights_->assign(tmp_pw);
-  } else {
-    dev_persistent_weights_ = nullptr;
-  }
-
+    copy_optional(rpu_device.persistentField(), dev_persistent_weights_, false, false, ignored);
+  } else { dev_persistent_weights_ = nullptr; }
   this->context_->synchronize();
-
-  delete[] tmp_ds;
-  delete[] tmp_df;
-  delete[] tmp_rb;
-  delete[] tmp_pw;
-  delete[] tmp;
 }
 
 template <typename T>
@@ -253,34 +228,53 @@ void PulsedRPUDeviceCuda<T>::applyWeightUpdate(T *weights, T *dw_and_current_wei
 
 template <typename T>
 void PulsedRPUDeviceCuda<T>::decayWeights(T *weights, T alpha, bool bias_no_decay) {
+  getPar().checkOperation(1);
 
   T *w = getPar().usesPersistentWeight() ? dev_persistent_weights_->getData() : weights;
 
-  RPU::math::elemscalealpha<T>(
+  if (dev_decay_scale_) {
+    RPU::math::elemscalealpha<T>(
+        this->context_, w, bias_no_decay ? MAX(this->size_ - this->d_size_, 0) : this->size_,
+        dev_decay_scale_->getData(), dev_4params_->getData(), alpha,
+        dev_reset_bias_ ? dev_reset_bias_->getData() : nullptr);
+  } else {
+  RPU::math::elemdecay<T>(
       this->context_, w, bias_no_decay ? MAX(this->size_ - this->d_size_, 0) : this->size_,
-      dev_decay_scale_->getData(), dev_4params_->getData(), alpha,
-      dev_reset_bias_ != nullptr ? dev_reset_bias_->getData() : nullptr);
+      dev_decay_scale_ ? dev_decay_scale_->getData() : nullptr, dev_4params_->getData(),
+      alpha, dev_reset_bias_ ? dev_reset_bias_->getData() : nullptr,
+      decay_scalar_, reset_scalar_);
+  }
 
   applyUpdateWriteNoise(weights);
 }
 
 template <typename T> void PulsedRPUDeviceCuda<T>::decayWeights(T *weights, bool bias_no_decay) {
+  getPar().checkOperation(1);
 
   T *w = getPar().usesPersistentWeight() ? dev_persistent_weights_->getData() : weights;
 
-  RPU::math::elemscale<T>(
+  if (dev_decay_scale_) {
+    RPU::math::elemscale<T>(
+        this->context_, w, bias_no_decay ? MAX(this->size_ - this->d_size_, 0) : this->size_,
+        dev_decay_scale_->getData(), dev_4params_->getData(), dev_reset_bias_ ? dev_reset_bias_->getData() : nullptr);
+  } else {
+  RPU::math::elemdecay<T>(
       this->context_, w, bias_no_decay ? MAX(this->size_ - this->d_size_, 0) : this->size_,
-      dev_decay_scale_->getData(), dev_4params_->getData(),
-      dev_reset_bias_ != nullptr ? dev_reset_bias_->getData() : nullptr);
+      dev_decay_scale_ ? dev_decay_scale_->getData() : nullptr, dev_4params_->getData(),
+      (T)1, dev_reset_bias_ ? dev_reset_bias_->getData() : nullptr,
+      decay_scalar_, reset_scalar_);
+  }
 
   applyUpdateWriteNoise(weights);
 }
 
 template <typename T>
 void PulsedRPUDeviceCuda<T>::driftWeights(T *weights, T time_since_last_call) {
+  getPar().checkOperation(4);
 
   T *w = getPar().usesPersistentWeight() ? dev_persistent_weights_->getData() : weights;
 
+  if (!this->wdrifter_cuda_) { return; }
   PulsedRPUDeviceCudaBase<T>::driftWeights(w, time_since_last_call);
   this->wdrifter_cuda_->saturate(w, dev_4params_->getData());
 
@@ -288,6 +282,7 @@ void PulsedRPUDeviceCuda<T>::driftWeights(T *weights, T time_since_last_call) {
 }
 
 template <typename T> void PulsedRPUDeviceCuda<T>::diffuseWeights(T *weights) {
+  getPar().checkOperation(2);
 
   if (dev_diffusion_rate_ == nullptr) {
     return; // no diffusion
@@ -401,6 +396,7 @@ template <typename T> void PulsedRPUDeviceCuda<T>::applyUpdateWriteNoise(T *dev_
 
 template <typename T>
 void PulsedRPUDeviceCuda<T>::resetAt(T *dev_weights, const char *dev_non_zero_msk) {
+  getPar().checkOperation(8);
 
   const auto &par = getPar();
 
@@ -416,6 +412,7 @@ void PulsedRPUDeviceCuda<T>::resetAt(T *dev_weights, const char *dev_non_zero_ms
 
 template <typename T>
 void PulsedRPUDeviceCuda<T>::resetCols(T *weights, int start_col, int n_cols_in, T reset_prob) {
+  getPar().checkOperation(8);
   // col-major in CUDA.
 
   T *w = getPar().usesPersistentWeight() ? dev_persistent_weights_->getData() : weights;
@@ -526,6 +523,18 @@ void PulsedRPUDeviceCuda<T>::runUpdateKernel(
   kpars->run(
       c->getStream(), dev_weights, m_batch, blm, this, up, dev_states, one_sided, x_counts_chunk,
       d_counts_chunk, cwo);
+}
+
+/*********************************************************************************/
+/* infinite granularity update — default (ConstantStep) */
+
+template <typename T>
+void PulsedRPUDeviceCuda<T>::doInfiniteGranularityUpdate(
+    T *dev_weights, const T *grad_matrix, curandState_t *dev_states) {
+  UNUSED(dev_weights);
+  UNUSED(grad_matrix);
+  UNUSED(dev_states);
+  RPU_FATAL("Infinite granularity update not available for this device!");
 }
 
 template class PulsedRPUDeviceCuda<float>;

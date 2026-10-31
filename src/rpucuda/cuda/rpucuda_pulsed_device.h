@@ -79,6 +79,15 @@ public:
 
   bool isPulsedDevice() const override { return true; };
   bool hasDirectUpdate() const override { return false; };
+  virtual bool hasInfiniteGranularityUpdate() const { return weight_granularity_ <= (T)0.0; };
+  virtual bool hasPulsedUpdate() const { return weight_granularity_ > (T)0.0; };
+  virtual T getPulsedUpdateWeight() const { return hasPulsedUpdate() ? (T)1.0 : (T)0.0; };
+  virtual bool containsInfiniteGranularityDevice() const { return hasInfiniteGranularityUpdate(); };
+  virtual void initUpdateCycle(int m_batch) { UNUSED(m_batch); };
+  virtual void doInfiniteGranularityUpdate(
+      T *dev_weights, const T *grad_matrix, curandState_t *dev_states) {
+    RPU_FATAL("Infinite granularity update not available for this device!");
+  };
   void doDirectUpdate(
       const T *x_input,
       const T *d_input,
@@ -163,12 +172,21 @@ public:
     swap(a.dev_diffusion_rate_, b.dev_diffusion_rate_);
     swap(a.dev_reset_bias_, b.dev_reset_bias_);
     swap(a.dev_decay_scale_, b.dev_decay_scale_);
+    swap(a.decay_scalar_, b.decay_scalar_); swap(a.reset_scalar_, b.reset_scalar_);
     swap(a.dev_4params_, b.dev_4params_);
     swap(a.dev_persistent_weights_, b.dev_persistent_weights_);
     swap(a.dev_neg_pulse_counter_, b.dev_neg_pulse_counter_);
     swap(a.dev_pos_pulse_counter_, b.dev_pos_pulse_counter_);
   };
 
+  std::unordered_map<std::string, size_t> getHiddenStateCudaBytes() const override {
+    const size_t bytes = sizeof(T) * this->size_;
+    return {{"decay_scales", dev_decay_scale_ ? bytes : 0},
+            {"diffusion_rates", dev_diffusion_rate_ ? bytes : 0},
+            {"reset_bias", dev_reset_bias_ ? bytes : 0},
+            {"drift_nu", this->wdrifter_cuda_ ? bytes : 0},
+            {"persistent_weights", dev_persistent_weights_ ? bytes : 0}};
+  }
   // implement abstract functions
   void decayWeights(T *dev_weights, bool bias_no_decay) override;
   void decayWeights(T *dev_weights, T alpha, bool bias_no_decay) override;
@@ -178,6 +196,8 @@ public:
   void resetCols(T *dev_weights, int start_col, int n_cols, T reset_prob) override;
   virtual void resetAt(T *dev_weights, const char *dev_non_zero_msk);
   void applyWeightUpdate(T *dev_weights, T *dw_and_current_weight_out) override;
+  void doInfiniteGranularityUpdate(
+      T *dev_weights, const T *grad_matrix, curandState_t *dev_states) override;
   void
   populateFrom(const AbstractRPUDevice<T> &rpu_device) override; // need to be called by derived
   void setDeviceParameterFrom(const AbstractRPUDevice<T> &rpu_device, T *dev_weights) override;
@@ -222,6 +242,7 @@ protected:
   std::unique_ptr<CudaArray<uint64_t>> dev_neg_pulse_counter_ = nullptr;
 
 private:
+  T decay_scalar_ = (T)1, reset_scalar_ = (T)0;
   void initialize();
   void copyParametersFrom(const PulsedRPUDevice<T> &rpu_device);
 

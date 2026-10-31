@@ -5,6 +5,7 @@
  */
 
 #include "rpu_linearstep_device.h"
+#include "rpu_parallel_init.h"
 #include "utility_functions.h"
 #include <chrono>
 #include <cmath>
@@ -28,13 +29,19 @@ void LinearStepRPUDevice<T>::populate(
     RPU_FATAL("Only mulitplicative noise supported with reverse up/down!");
   }
 
+  const bool parallel_init = useParallelDeviceInit(this->size_);
+  const auto row_seeds =
+      parallel_init ? makeDeviceInitRowSeeds(rng, this->d_size_) : std::vector<unsigned int>();
+#pragma omp parallel for if(parallel_init) schedule(static)
   for (int i = 0; i < this->d_size_; ++i) {
-
+    RealWorldRNG<T> row_rng(parallel_init ? row_seeds[i] : 1);
+    RealWorldRNG<T> *cell_rng = parallel_init ? &row_rng : rng;
     for (int j = 0; j < this->x_size_; ++j) {
 
-      T diff_slope_at_bound_up = par.ls_decrease_up + par.ls_decrease_up_dtod * rng->sampleGauss();
+      T diff_slope_at_bound_up =
+          par.ls_decrease_up + par.ls_decrease_up_dtod * cell_rng->sampleGauss();
       T diff_slope_at_bound_down =
-          par.ls_decrease_down + par.ls_decrease_down_dtod * rng->sampleGauss();
+          par.ls_decrease_down + par.ls_decrease_down_dtod * cell_rng->sampleGauss();
 
       if (!par.ls_allow_increasing_slope) {
         /* we force the number to be positive when requested [RRAM]*/
@@ -95,10 +102,10 @@ template <typename T> void LinearStepRPUDevice<T>::printDP(int x_count, int d_co
       std::cout << w_slope_up_[i][j] << ",";
       std::cout << w_slope_down_[i][j] << ">]";
       std::cout.precision(10);
-      std::cout << this->w_decay_scale_[i][j] << ", ";
+      std::cout << this->w_decay_scale_.value(i * this->x_size_ + j) << ", ";
       std::cout.precision(6);
-      std::cout << this->w_diffusion_rate_[i][j] << ", ";
-      std::cout << this->w_reset_bias_[i][j];
+      std::cout << this->w_diffusion_rate_.value(i * this->x_size_ + j) << ", ";
+      std::cout << this->w_reset_bias_.value(i * this->x_size_ + j);
       if (persist_if) {
         std::cout << ", " << this->w_persistent_[i][j];
       }
@@ -218,6 +225,50 @@ void LinearStepRPUDevice<T>::doDenseUpdate(T **weights, int *coincidences, RNG<T
                                    w[j], w_apparent[j], sign, scale_down[j], scale_up[j],
                                    slope_down[j], slope_up[j], min_bound[j], max_bound[j],
                                    par.dw_min_std, write_noise_std, rng););
+  }
+}
+
+/*********************************************************************************/
+/* infinite granularity update */
+
+template <typename T>
+void LinearStepRPUDevice<T>::doInfiniteGranularityUpdate(
+    T **weights,
+    const T *x_input,
+    int x_inc,
+    const T *d_input,
+    int d_inc,
+    T learning_rate,
+    RNG<T> *rng) {
+
+  const auto &par = getPar();
+  T write_noise_std = par.write_noise_std * (par.dw_min == (T)0.0 ? (T)1.0 : par.dw_min);
+
+  for (int i = 0; i < this->d_size_; i++) {
+    T d_val = d_input[i * d_inc];
+    if (d_val == (T)0.0) {
+      continue;
+    }
+
+    T *scale_down = this->w_scale_down_[i];
+    T *scale_up = this->w_scale_up_[i];
+    T *slope_down = w_slope_down_[i];
+    T *slope_up = w_slope_up_[i];
+    T *w = par.usesPersistentWeight() ? this->w_persistent_[i] : weights[i];
+    T *w_apparent = weights[i];
+    T *min_bound = this->w_min_bound_[i];
+    T *max_bound = this->w_max_bound_[i];
+
+    IG_UPDATE_W_LOOP_INNER(
+      T sd = scale_down[j] * abs_G_lr;
+      T su = scale_up[j] * abs_G_lr;
+      T sld = slope_down[j] * abs_G_lr;
+      T slu = slope_up[j] * abs_G_lr;
+      update_once_mult(
+          w[j], w_apparent[j], sign, sd, su, sld, slu,
+          min_bound[j], max_bound[j], (T)0.0, write_noise_std,
+          rng);
+    );
   }
 }
 

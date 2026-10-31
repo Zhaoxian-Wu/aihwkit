@@ -5,6 +5,7 @@
 # Licensed under the MIT license. See LICENSE file in the project root for details.
 
 """High level analog tiles (base)."""
+
 # pylint: disable=too-few-public-methods, abstract-method, too-many-instance-attributes
 
 from collections import OrderedDict
@@ -24,7 +25,8 @@ from aihwkit.exceptions import TileError
 from aihwkit.simulator.parameters.mapping import MappingParameter
 from aihwkit.simulator.parameters.base import RPUConfigGeneric
 from aihwkit.simulator.parameters.runtime import RuntimeParameter
-from aihwkit.simulator.parameters.enums import RPUDataType
+from aihwkit.simulator.parameters.enums import RPUDataType, AnalogContextDataViewMode
+from aihwkit.simulator.parameters.hidden_state import HiddenStateParameter
 from aihwkit.optim.context import AnalogContext
 
 
@@ -55,6 +57,9 @@ class AnalogTileStateNames:
     ANALOG_STATE_PREFIX = "analog_tile_state_"
     ANALOG_STATE_NAME = "analog_tile_state"
     EXTRA = "state_extra"
+    CONTEXT_MODE = "analog_context_mode"
+    CONTEXT_BUFFER = "analog_context_buffer"
+    LEGACY_CONTEXT = "analog_legacy_context"
 
     @staticmethod
     def get_field_names() -> List[str]:
@@ -303,6 +308,9 @@ class SimulatorTileWrapper:
             weights as a read-only `torch.nn.Parameter` view.
     """
 
+    _hidden_state_device_schema: str = ""
+    analog_legacy_context: Optional[Tensor] = None
+
     def __init__(
         self,
         out_size: int,
@@ -393,28 +401,30 @@ class SimulatorTileWrapper:
         # set_shared_weights, while CPU tiles expect (d_size, x_size).
         is_cuda = "Cuda" in type(self.tile).__name__
         if is_cuda:
-            w_cpu = self.tile.get_weights()  # (d_size, x_size) on CPU
-            # Normal path after .cuda(device) / .to(device): analog_ctx has
-            # already been refreshed onto the target GPU, so it is the most
-            # reliable source of the tile's concrete cuda:N placement.
-            if hasattr(self, "analog_ctx") and self.analog_ctx._raw_data().is_cuda:
+            # A later binding can occur while analog_ctx has already moved to
+            # CPU. The previous shared tensor then identifies the CUDA device.
+            old_shared = self._shared_weight_tensor
+            if old_shared is None and hasattr(self, "analog_ctx"):
+                old_context = self.analog_ctx._raw_data()
+                if old_context.is_cuda and old_context.shape == (d_size, x_size):
+                    old_shared = old_context.t()
+            if old_shared is not None and old_shared.is_cuda:
+                tile_device = old_shared.device
+            elif hasattr(self, "analog_ctx") and self.analog_ctx._raw_data().is_cuda:
                 tile_device = self.analog_ctx._raw_data().device
             else:
-                # Fallback for partial-initialization / transition windows
-                # where analog_ctx does not exist yet or still points to CPU.
-                # In particular, __init__() binds shared weights before
-                # analog_ctx is created, so CUDA tiles must use the active
-                # CUDA context established by the caller.
+                # During initial CUDA construction, the caller selects the
+                # tile's device through the active CUDA context.
                 tile_device = torch_device("cuda", cuda_device(None).idx)
-            shared = zeros(x_size, d_size, dtype=self.get_dtype(), device=tile_device)
+            shared = empty(x_size, d_size, dtype=self.get_dtype(), device=tile_device)
+            # On first binding, C++ copies its device weights into shared.
+            # On a later binding it already points to the previous shared tensor.
+            if old_shared is not None and old_shared.is_cuda:
+                shared.copy_(old_shared)
         else:
             tile_device = torch_device("cpu")
             shared = zeros(d_size, x_size, dtype=self.get_dtype(), device=tile_device)
         self.tile.set_shared_weights(shared)
-        # CUDA set_shared_weights does not auto-populate the buffer (unlike CPU).
-        # Force-sync from the tile's internal device weights into the shared tensor.
-        if is_cuda:
-            shared.copy_(w_cpu.t().to(tile_device))
         self._shared_weight_tensor = shared
 
     def _get_tile_weights_ref(self) -> Tensor:
@@ -507,10 +517,7 @@ class SimulatorTileWrapper:
             shared_weights = getattr(self, "shared_weights", None)
             if shared_weights is not None:
                 target = shared_weights.data
-                if (
-                    not hasattr(self.tile, "get_weights_cuda")
-                    and target.shape != weights.shape
-                ):
+                if not hasattr(self.tile, "get_weights_cuda") and target.shape != weights.shape:
                     # Replacing .data is intentional here: a CUDA checkpoint can
                     # restore the Parameter with transposed CUDA layout, and
                     # copy_ cannot change the target tensor shape.
@@ -655,12 +662,32 @@ class SimulatorTileWrapper:
 
         SN = AnalogTileStateNames
         current_dict[SN.WEIGHTS] = self.tile.get_weights()
-        current_dict[SN.HIDDEN_PARAMETERS] = self.tile.get_hidden_parameters().data
+        compact = self._compact_hidden_state_enabled()
+        current_dict[SN.HIDDEN_PARAMETERS] = (
+            self.export_hidden_state() if compact else self.tile.get_hidden_parameters().data
+        )
         current_dict[SN.HIDDEN_PARAMETER_NAMES] = self.tile.get_hidden_parameter_names()
         current_dict[SN.CLASS] = type(self).__name__
         current_dict[SN.LR] = self.tile.get_learning_rate()
         current_dict.pop("tile", None)
-        current_dict[SN.CONTEXT] = self.analog_ctx._raw_data().detach()
+        current_dict[SN.CONTEXT] = (
+            self.analog_ctx._raw_data().new_empty(0)
+            if compact
+            else self.analog_ctx._raw_data().detach()
+        )
+        if compact:
+            # Full-object pickling also contains Module._parameters. The raw
+            # context is rebuilt below on load; keeping it here would serialize
+            # another physical-weight backing through Parameter.__reduce_ex__.
+            if "_parameters" in current_dict:
+                current_dict["_parameters"] = {
+                    key: value
+                    for key, value in current_dict["_parameters"].items()
+                    if key != SN.CONTEXT
+                }
+            current_dict[SN.CONTEXT_MODE] = self.analog_ctx.data_view_mode
+            if self.analog_ctx.data_view_mode == AnalogContextDataViewMode.BUFFER:
+                current_dict[SN.CONTEXT_BUFFER] = self.analog_ctx._buffer_data().detach()
         current_dict[SN.EXTRA] = self.tile.dump_extra()
         current_dict[SN.VERSION] = __version__
 
@@ -701,6 +728,8 @@ class SimulatorTileWrapper:
 
         # pylint: disable=too-many-locals, too-many-statements, too-many-branches
 
+        context_mode = None
+        context_buffer = None
         if getattr(self, "ignore_analog_state", False) or state.get("ignore_analog_state", False):
             self.__dict__.update(state)
             analog_ctx = self.analog_ctx
@@ -712,6 +741,14 @@ class SimulatorTileWrapper:
             analog_ctx = current_dict.pop(SN.CONTEXT, None)
             weights = current_dict.pop(SN.WEIGHTS)
             extra = current_dict.pop(SN.EXTRA, None)
+            context_mode = current_dict.pop(SN.CONTEXT_MODE, None)
+            context_buffer = current_dict.pop(SN.CONTEXT_BUFFER, None)
+            legacy_context = current_dict.pop(SN.LEGACY_CONTEXT, None)
+            if context_mode == AnalogContextDataViewMode.BUFFER and context_buffer is None:
+                raise TileError("Compact BUFFER context is missing its residual")
+            if context_buffer is not None and context_mode != AnalogContextDataViewMode.BUFFER:
+                raise TileError("Unexpected residual for a non-BUFFER context")
+            self.analog_legacy_context = legacy_context
 
             hidden_parameters = current_dict.pop(SN.HIDDEN_PARAMETERS)
             hidden_parameters_names = current_dict.pop(SN.HIDDEN_PARAMETER_NAMES, [])
@@ -756,9 +793,12 @@ class SimulatorTileWrapper:
                     "Mismatch with loaded analog state: Hidden parameter structure is unexpected."
                 )
 
-            if not isinstance(hidden_parameters, Tensor):
-                hidden_parameters = from_numpy(array(hidden_parameters))
-            self.tile.set_hidden_parameters(hidden_parameters)
+            if isinstance(hidden_parameters, dict):
+                self.import_hidden_state(hidden_parameters)
+            else:
+                if not isinstance(hidden_parameters, Tensor):
+                    hidden_parameters = from_numpy(array(hidden_parameters))
+                self.tile.set_hidden_parameters(hidden_parameters)
             if not isinstance(weights, Tensor):
                 weights = from_numpy(array(weights))
             self.tile.set_weights(weights)
@@ -810,6 +850,67 @@ class SimulatorTileWrapper:
                 #        analog context backing, so no additional context copy
                 #        is needed.
                 # self.analog_ctx = self.analog_ctx.to(to_device)
+
+        if context_mode is not None:
+            self.analog_ctx.data_view_mode = context_mode
+            if context_buffer is not None:
+                self.analog_ctx._buffer_data().copy_(
+                    context_buffer.to(device=self.device, dtype=self.get_dtype())
+                )
+
+    def restore_legacy_context_buffer(self) -> None:
+        """Explicitly interpret a preserved legacy context entry as a digital residual.
+
+        Legacy checkpoints do not identify their public context view mode. This
+        method requires the caller to establish that the entry was a BUFFER;
+        it never guesses from tensor values or overwrites physical tile weights.
+        """
+        value = self.analog_legacy_context
+        if value is None:
+            raise TileError("No unresolved legacy context entry is available")
+        if tuple(value.shape) != (self.out_size, self.in_size):
+            raise TileError("Legacy context buffer shape mismatch")
+        self.analog_ctx.enable_buffer()
+        self.analog_ctx._buffer_data().copy_(value.to(device=self.device, dtype=self.get_dtype()))
+        self.analog_legacy_context = None
+
+    def _compact_hidden_state_enabled(self) -> bool:
+        policy = getattr(self, "_hidden_state_policy", HiddenStateParameter())
+        return policy.checkpoint_format == "compact"
+
+    def get_hidden_state_info(self) -> Dict[str, Any]:
+        """Inspect native field representations and host bytes without materializing values."""
+        result = self.tile.get_hidden_state_info()
+        for info in result.values():
+            info["shape"] = (self.out_size, self.in_size + int(self.analog_bias))
+            info["dtype"] = self.get_dtype()
+        return result
+
+    def export_hidden_state(self) -> Dict[str, Any]:
+        """Export named dense/scalar/forbidden fields without a stacked hidden tensor."""
+        policy = getattr(self, "_hidden_state_policy", HiddenStateParameter())
+        return {
+            "format_version": 1,
+            "device_schema": self._hidden_state_device_schema,
+            "shape": (self.out_size, self.in_size + int(self.analog_bias)),
+            "forbidden_operations": tuple(sorted(set(policy.forbidden_operations))),
+            "fields": self.tile.export_hidden_state(),
+        }
+
+    def import_hidden_state(self, state: Dict[str, Any]) -> None:
+        """Restore compact native state, validating its schema and operation contract."""
+        policy = getattr(self, "_hidden_state_policy", HiddenStateParameter())
+        if state.get("format_version") != 1:
+            raise TileError("Unsupported compact hidden-state format version")
+        if state.get("device_schema") != self._hidden_state_device_schema:
+            raise TileError("Compact hidden-state device schema mismatch")
+        if tuple(state.get("shape", ())) != (self.out_size, self.in_size + int(self.analog_bias)):
+            raise TileError("Compact hidden-state shape mismatch")
+        if tuple(state.get("forbidden_operations", ())) != tuple(
+            sorted(set(policy.forbidden_operations))
+        ):
+            raise TileError("Compact hidden-state operation contract mismatch")
+        self.tile.import_hidden_state(state["fields"])
 
     @no_grad()
     def post_update_step(self) -> None:
@@ -874,8 +975,8 @@ class SimulatorTileWrapper:
         device = self.device  # the tile's CUDA device
         if not isinstance(weight, Tensor):
             weight = from_numpy(array(weight))
-        weight = weight.detach().to(dtype=d_type, device=device).reshape(
-            self.out_size, self.in_size
+        weight = (
+            weight.detach().to(dtype=d_type, device=device).reshape(self.out_size, self.in_size)
         )
 
         if self.analog_bias:
@@ -902,8 +1003,7 @@ class SimulatorTileWrapper:
 
     # pylint: disable=invalid-name
     def to(self, device: torch_device) -> "SimulatorTileWrapper":
-        """Move the tile to a device.
-        """
+        """Move the tile to a device."""
         if device.type == "cuda":
             self.cuda(device)
         else:
@@ -922,7 +1022,8 @@ class SimulatorTileWrapper:
 
         self.analog_ctx._replace_raw_data(self.analog_ctx._raw_data().cpu())
         self.analog_ctx.reset(self)
-        self._shared_weight_tensor = None
+        # Keep the CUDA backing until _bind_shared_weights copies its data to
+        # the replacement tensor. The native tile is still on CUDA here.
         self._bind_shared_weights()
         self._sync_analog_ctx_weights()
 

@@ -52,6 +52,13 @@ template <typename T> struct AbstractRPUDeviceMetaParameter : SimpleMetaParamete
   virtual ~AbstractRPUDeviceMetaParameter() {}
   bool _device_parameter_mode_manual = false;
   unsigned int construction_seed = 0;
+  bool lazy_hidden_state = false;
+  unsigned int forbidden_operations = 0; // decay=1, diffusion=2, drift=4, reset=8
+  void checkOperation(unsigned int operation) const {
+    if (forbidden_operations & operation) {
+      throw std::runtime_error("Operation forbidden by the hidden-state training contract");
+    }
+  }
   bool _par_initialized = false;
 
   virtual AbstractRPUDevice<T> *createDevice(int x_size, int d_size, RealWorldRNG<T> *rng) = 0;
@@ -79,6 +86,8 @@ template <typename T> struct AbstractRPUDeviceMetaParameter : SimpleMetaParamete
     swap(static_cast<SimpleMetaParameter<T> &>(a), static_cast<SimpleMetaParameter<T> &>(b));
     swap(a._device_parameter_mode_manual, b._device_parameter_mode_manual);
     swap(a.construction_seed, b.construction_seed);
+    swap(a.lazy_hidden_state, b.lazy_hidden_state);
+    swap(a.forbidden_operations, b.forbidden_operations);
     swap(a._par_initialized, b._par_initialized);
   }
 };
@@ -124,6 +133,16 @@ public:
   std::unique_ptr<AbstractRPUDevice<T>> cloneUnique() const {
     return std::unique_ptr<AbstractRPUDevice<T>>(clone());
   };
+  virtual std::vector<HiddenStateInfo<T>> getDPStorage() const {
+    std::vector<std::string> names; getDPNames(names);
+    return std::vector<HiddenStateInfo<T>>(names.size(),
+        {HiddenStateKind::Dense, (T)0, sizeof(T) * (size_t)getDSize() * getXSize()});
+  }
+  virtual void setDPConstants(const std::vector<HiddenStateInfo<T>> &state) {
+    for (const auto &field : state) {
+      if (field.kind != HiddenStateKind::Dense) { throw std::runtime_error("Unsupported compact field"); }
+    }
+  }
   virtual void getDPNames(std::vector<std::string> &names) const = 0;
   virtual void getDeviceParameter(T **weights, std::vector<T *> &data_ptrs) = 0;
   virtual void setDeviceParameter(T **out_weights, const std::vector<T *> &data_ptrs) = 0;
