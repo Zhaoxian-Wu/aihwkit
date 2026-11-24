@@ -26,7 +26,7 @@ def _load():
         lib=C.CDLL(None)
         lib.sout_thread_rows_original_path.restype=C.c_char_p
         original=Path(lib.sout_thread_rows_original_path().decode())
-        assert hashlib.sha256(original.read_bytes()).hexdigest()=='2fdbe24ec51336511cdaedb857fc4b0a5c3ae7d88476500d9121ab00ffd12f88'
+        assert hashlib.sha256(original.read_bytes()).hexdigest()=='eb058d840e8c40b0889a8061a46fa0b9118ec2641936d4d9d05a0a0e938274f6'
         lib.sout_thread_rows_begin.argtypes=[C.c_void_p,C.c_size_t,C.c_size_t,C.c_void_p]
         lib.sout_thread_rows_end.argtypes=[]
         lib.sout_thread_rows_state.restype=C.c_void_p

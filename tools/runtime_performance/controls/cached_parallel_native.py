@@ -3,14 +3,28 @@ from contextlib import contextmanager
 from pathlib import Path
 import ctypes as C,hashlib,os,threading
 path=Path(os.environ['SOUT_CACHED_PARALLEL_LIBRARY'])
-assert hashlib.sha256(path.read_bytes()).hexdigest()=='2fdbe24ec51336511cdaedb857fc4b0a5c3ae7d88476500d9121ab00ffd12f88'
+assert hashlib.sha256(path.read_bytes()).hexdigest()=='eb058d840e8c40b0889a8061a46fa0b9118ec2641936d4d9d05a0a0e938274f6'
 lib=C.CDLL(None);lib.sout_cached_parallel_config.argtypes=[C.c_int];lib.sout_cached_parallel_calls.restype=C.c_ulonglong
+lib.sout_cached_adjacent_native_enable.argtypes=[C.c_int]
+lib.sout_cached_adjacent_native_calls.restype=C.c_ulonglong
+lib.sout_cached_adjacent_native_declines.restype=C.c_ulonglong
+def adjacent_counts():return [lib.sout_cached_adjacent_native_calls(),lib.sout_cached_adjacent_native_declines()]
+def adjacent_state():return lib.sout_cached_adjacent_native_state()
+assert adjacent_state()==0 and adjacent_counts()==[0,0]
+_adjacent_selected=__import__('os').environ['SOUT_ADJACENT_SELECTED']=='1'
+assert __import__('os').environ['SOUT_ADJACENT_SELECTED'] in ['0','1']
+def select_adjacent(value):
+ global _adjacent_selected
+ assert threading.current_thread() is threading.main_thread() and not _reading and state()==0
+ _adjacent_selected=bool(value)
+
 _reading=False
 def state():return lib.sout_cached_parallel_state()
 def calls():return lib.sout_cached_parallel_calls()
 def _set(enabled):
  assert lib.sout_cached_parallel_config(8 if enabled else 0)==0
  assert state()==(8 if enabled else 0)
+ assert lib.sout_cached_adjacent_native_enable(int(bool(enabled) and _adjacent_selected))==0 and adjacent_state()==int(bool(enabled) and _adjacent_selected)
 def set_enabled(enabled):
  assert threading.current_thread() is threading.main_thread() and not _reading
  _set(enabled)
