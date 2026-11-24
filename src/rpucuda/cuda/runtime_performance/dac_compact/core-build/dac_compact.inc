@@ -3,6 +3,8 @@
 #include <cub/block/block_reduce.cuh>
 #include "dac_compact_validation.hpp"
 namespace sout_dac_compact {
+constexpr unsigned WarpRows=Threads/32;
+static_assert(Threads==512 && Threads%32==0);
 using Scan=cub::BlockScan<unsigned,Threads,cub::BLOCK_SCAN_WARP_SCANS>;
 using Reduce32=cub::BlockReduce<unsigned,Threads>;
 using Reduce64=cub::BlockReduce<unsigned long long,Threads>;
@@ -17,16 +19,17 @@ __global__ __launch_bounds__(Threads) void compact(RPU::SoutPreparedHeadView vie
     const sout_prepared_dac_interval::Constants* rows,float bound,float res,
     int* indices,float* values,unsigned* counts,unsigned* row_flags,unsigned* flags,
     unsigned long long* stats) {
-  __shared__ Temp temp;
-  __shared__ unsigned carry;
-  const size_t row=blockIdx.x,groups=view.width/4,arena=row*Capacity;
+  const unsigned lane=threadIdx.x&31u,warp=threadIdx.x>>5;
+  const size_t row=static_cast<size_t>(blockIdx.x)*WarpRows+warp;
+  // Every lane in an out-of-range warp exits together. No block collective
+  // follows; partial final blocks cannot strand another warp at a barrier.
+  if(row>=view.batch)return;
+  const size_t groups=view.width/4,arena=row*Capacity;
   const auto c=rows[row];
-  if(threadIdx.x==0)carry=0;
-  __syncthreads();
-  unsigned bad=0;
+  unsigned carry=0,bad=0;
   unsigned long long zeros=0,certified=0,fallback=0,uncertain=0;
-  for(size_t first=0;first<groups;first+=Threads) {
-    const size_t group=first+threadIdx.x;
+  for(size_t first=0;first<groups;first+=32) {
+    const size_t group=first+lane;
     float v[4]={0.f,0.f,0.f,0.f};
     unsigned n=0;
     if(group<groups) {
@@ -44,10 +47,16 @@ __global__ __launch_bounds__(Threads) void compact(RPU::SoutPreparedHeadView vie
         if(__float_as_uint(v[q])==0x80000000u)bad|=NegativeZero;
       }
     }
-    // Every thread participates, including the partial final chunk.
-    unsigned prefix,aggregate;
-    Scan(temp.scan).ExclusiveSum(n,prefix,aggregate);
-    unsigned destination=carry+prefix;
+    // Warp-local inclusive integer scan. The shuffle reads the preceding
+    // iteration's value in every active lane before the predicated addition.
+    unsigned inclusive=n;
+    #pragma unroll
+    for(unsigned offset=1;offset<32;offset<<=1) {
+      const unsigned previous=__shfl_up_sync(0xffffffffu,inclusive,offset);
+      if(lane>=offset)inclusive+=previous;
+    }
+    const unsigned aggregate=__shfl_sync(0xffffffffu,inclusive,31);
+    unsigned destination=carry+inclusive-n;
     #pragma unroll
     for(unsigned q=0;q<4;++q)if(v[q]!=0.f) {
       if(destination<Capacity) {
@@ -56,12 +65,10 @@ __global__ __launch_bounds__(Threads) void compact(RPU::SoutPreparedHeadView vie
       }
       ++destination;
     }
-    __syncthreads();
-    if(threadIdx.x==0)carry+=aggregate;
-    __syncthreads();
+    carry+=aggregate;
   }
-  const unsigned row_bad=Reduce32(temp.reduce32).Reduce(bad,BitOr{});
-  if(threadIdx.x==0) {
+  const unsigned row_bad=__reduce_or_sync(0xffffffffu,bad);
+  if(lane==0) {
     const unsigned result=row_bad|(carry>Capacity?Overflow:0u);
     counts[row]=carry;row_flags[row]=result;
     if(result)atomicOr(flags,result);
@@ -70,9 +77,11 @@ __global__ __launch_bounds__(Threads) void compact(RPU::SoutPreparedHeadView vie
     const unsigned long long local[]={zeros,certified,fallback,uncertain};
     #pragma unroll
     for(unsigned q=0;q<4;++q) {
-      __syncthreads();
-      const unsigned long long total=Reduce64(temp.reduce64).Sum(local[q]);
-      if(threadIdx.x==0&&total)atomicAdd(stats+q,total);
+      unsigned long long total=local[q];
+      #pragma unroll
+      for(unsigned offset=16;offset;offset>>=1)
+        total+=__shfl_down_sync(0xffffffffu,total,offset);
+      if(lane==0&&total)atomicAdd(stats+q,total);
     }
   }
 }
@@ -98,7 +107,7 @@ extern "C" int sout_dac_compact_run(const RPU::SoutPreparedHeadView* view,const 
     e=cudaGetLastError();
   }
   if(!e) {
-    #define LAUNCH(C,A) compact<C,A><<<view->batch,Threads,0,stream>>>(*view,static_cast<const sout_prepared_dac_interval::Constants*>(rows),bound,res,indices,values,counts,row_flags,flags,stats)
+    #define LAUNCH(C,A) compact<C,A><<<(view->batch+WarpRows-1)/WarpRows,Threads,0,stream>>>(*view,static_cast<const sout_prepared_dac_interval::Constants*>(rows),bound,res,indices,values,counts,row_flags,flags,stats)
     if(variant){if(audit){LAUNCH(true,true);}else{LAUNCH(true,false);}}
     else{if(audit){LAUNCH(false,true);}else{LAUNCH(false,false);}}
     #undef LAUNCH
