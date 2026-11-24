@@ -9,7 +9,7 @@
 #define ADC_VALUES output,input,scales,rows,any,states,width,batch,noise,bound,resolution,out_scale,asymmetry,mapping,options,blocks,threads,variant,counts,stream_pointer
 extern "C" int sout_gaussian_adc(ADC_ARGS);
 extern "C" void *sout_adc_owner_partitions_create(size_t,size_t,int);
-extern "C" int sout_adc_owner_partitions_run(void*,ADC_ARGS);
+extern "C" int sout_adc_mapping_cache_run(void*,ADC_ARGS);
 extern "C" void sout_adc_owner_partitions_destroy(void*);
 namespace {
 thread_local bool active=false;
@@ -36,10 +36,10 @@ extern "C" int sout_adc_owner_native_ephemeral4(ADC_ARGS) {
   int status=cudaStreamIsCapturing(stream,&capture);
   if(status){++observed[6];return status;}
   if(capture!=cudaStreamCaptureStatusNone){++observed[8];return cudaErrorStreamCaptureUnsupported;}
-  void *plan=sout_adc_owner_partitions_create(width,batch,4);
+  void *plan=sout_adc_owner_partitions_create(width,batch,8);
   if(!plan){++observed[5];return cudaErrorMemoryAllocation;}
   ++observed[3];
-  status=sout_adc_owner_partitions_run(plan,ADC_VALUES);
+  status=sout_adc_mapping_cache_run(plan,ADC_VALUES);
   if(status)++observed[6];else ++observed[1];
   // Capture asynchronous failures before returning to the original native
   // poll. No partial computation ever replays the original SDK path.
