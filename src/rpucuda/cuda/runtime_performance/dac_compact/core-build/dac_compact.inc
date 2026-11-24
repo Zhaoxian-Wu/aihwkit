@@ -15,7 +15,7 @@ struct BitOr {
 // convert_four<Certify,Audit> is generated from the unchanged original converter
 // body, and is placed immediately before this file in the frozen translation unit.
 template<bool Certify,bool Audit>
-__global__ __launch_bounds__(Threads) void compact(RPU::SoutPreparedHeadView view,
+__global__ __launch_bounds__(Threads) void compact_ptxscan(RPU::SoutPreparedHeadView view,
     const sout_prepared_dac_interval::Constants* rows,float bound,float res,
     int* indices,float* values,unsigned* counts,unsigned* row_flags,unsigned* flags,
     unsigned long long* stats) {
@@ -50,11 +50,28 @@ __global__ __launch_bounds__(Threads) void compact(RPU::SoutPreparedHeadView vie
     // Warp-local inclusive integer scan. The shuffle reads the preceding
     // iteration's value in every active lane before the predicated addition.
     unsigned inclusive=n;
-    #pragma unroll
-    for(unsigned offset=1;offset<32;offset<<=1) {
-      const unsigned previous=__shfl_up_sync(0xffffffffu,inclusive,offset);
-      if(lane>=offset)inclusive+=previous;
-    }
+    // PTX8.8 shfl.sync.up with c=0: predicate iff lane>=offset.
+    // Same unsigned-add pattern as CUDA12.9 CUB InclusiveScanStep<uint32>.
+    asm volatile("{.reg .u32 other; .reg .pred valid; "
+      "shfl.sync.up.b32 other|valid, %1, 1, 0, 0xffffffff; "
+      "@valid add.u32 other, other, %1; mov.u32 %0, other;}"
+      : "=r"(inclusive) : "r"(inclusive));
+    asm volatile("{.reg .u32 other; .reg .pred valid; "
+      "shfl.sync.up.b32 other|valid, %1, 2, 0, 0xffffffff; "
+      "@valid add.u32 other, other, %1; mov.u32 %0, other;}"
+      : "=r"(inclusive) : "r"(inclusive));
+    asm volatile("{.reg .u32 other; .reg .pred valid; "
+      "shfl.sync.up.b32 other|valid, %1, 4, 0, 0xffffffff; "
+      "@valid add.u32 other, other, %1; mov.u32 %0, other;}"
+      : "=r"(inclusive) : "r"(inclusive));
+    asm volatile("{.reg .u32 other; .reg .pred valid; "
+      "shfl.sync.up.b32 other|valid, %1, 8, 0, 0xffffffff; "
+      "@valid add.u32 other, other, %1; mov.u32 %0, other;}"
+      : "=r"(inclusive) : "r"(inclusive));
+    asm volatile("{.reg .u32 other; .reg .pred valid; "
+      "shfl.sync.up.b32 other|valid, %1, 16, 0, 0xffffffff; "
+      "@valid add.u32 other, other, %1; mov.u32 %0, other;}"
+      : "=r"(inclusive) : "r"(inclusive));
     const unsigned aggregate=__shfl_sync(0xffffffffu,inclusive,31);
     unsigned destination=carry+inclusive-n;
     #pragma unroll
@@ -107,7 +124,7 @@ extern "C" int sout_dac_compact_run(const RPU::SoutPreparedHeadView* view,const 
     e=cudaGetLastError();
   }
   if(!e) {
-    #define LAUNCH(C,A) compact<C,A><<<(view->batch+WarpRows-1)/WarpRows,Threads,0,stream>>>(*view,static_cast<const sout_prepared_dac_interval::Constants*>(rows),bound,res,indices,values,counts,row_flags,flags,stats)
+    #define LAUNCH(C,A) compact_ptxscan<C,A><<<(view->batch+WarpRows-1)/WarpRows,Threads,0,stream>>>(*view,static_cast<const sout_prepared_dac_interval::Constants*>(rows),bound,res,indices,values,counts,row_flags,flags,stats)
     if(variant){if(audit){LAUNCH(true,true);}else{LAUNCH(true,false);}}
     else{if(audit){LAUNCH(false,true);}else{LAUNCH(false,false);}}
     #undef LAUNCH
