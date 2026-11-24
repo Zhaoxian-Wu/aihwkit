@@ -8,6 +8,7 @@ using FinalAdcKernel=int (*)(float*,const float*,const float*,int*,int*,void*,si
     float,float,float,float,float,const float*,int,int,int,int,unsigned long long*,void*);
 struct FinalAdcConfig {
   bool enabled=false;FinalAdcKernel kernel=nullptr;
+  int variant=4; // Isolated qualified baseline4 or candidate8; never another mode.
   // eligible calls, metadata declines, gate declines, launches, RNG queries,
   // mapping queries, mapping marks, original polls, control rejects, errors.
   unsigned long long counts[10]{};
@@ -71,7 +72,7 @@ int try_final_adc(void *owner,float *output,bool trans,bool with_noise) {
   if(!rows||!any||!scales)fail("Final ADC native array mismatch");
   const int status=f.kernel(output,v.raw_output,scales,rows,any,rng,s.width,s.batch,
       s.noise,s.bound,s.res,s.outscale,s.asym,mapping,s.negative?4:0,
-      static_cast<int>(logical/1024),1024,4,nullptr,s.stream);
+      static_cast<int>(logical/1024),1024,f.variant,nullptr,s.stream);
   if(status)fail("Final ADC kernel failed after admission");
   ++f.counts[3];
   if(sout_output_mapping_mark(owner))fail("Final ADC mapping mark failed");
@@ -90,6 +91,13 @@ extern "C" int sout_final_adc_config(int enabled,void *kernel) {
   }
   final_adc.enabled=enabled!=0;final_adc.kernel=reinterpret_cast<FinalAdcKernel>(kernel);return 0;
 }
+extern "C" int sout_final_adc_variant_config(int variant) {
+  if(scope.active||(variant!=4&&variant!=8)) {
+    ++final_adc.counts[8];return -1;
+  }
+  final_adc.variant=variant;return 0;
+}
+extern "C" int sout_final_adc_variant_state(){return final_adc.variant;}
 extern "C" int sout_final_adc_state(){return final_adc.enabled?1:0;}
 extern "C" int sout_final_adc_counts(unsigned long long *output,size_t count) {
   if(!output||count!=10)return -1;
