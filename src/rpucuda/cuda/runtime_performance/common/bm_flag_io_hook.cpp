@@ -1,0 +1,194 @@
+/**
+ * (C) Copyright 2026 IBM. All Rights Reserved.
+ * Licensed under the MIT license. See LICENSE.aihwkit-kernel-reference.
+ * Isolated exact-function wrapper for frozen native1a. No AIHWKit edits.
+ * The 184-byte POD view is pinned to preserved io_manager.h, validated against
+ * original native getters at runtime; unsupported objects call the original.
+ */
+#include <cuda_runtime_api.h>
+#include <dlfcn.h>
+#include <cmath>
+#include <cstdint>
+#include <cstddef>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+extern "C" int sout_flag_only(float*,const float*,const float*,int*,int*,void*,size_t,size_t,
+    float,float,float,float,float,const float*,int,int,int,int,void*);
+namespace {
+struct ManagerView {
+  void *context;int in_size,out_size;void *noise_manager,*maximizer;
+  int buffer_batch,batch;bool input_trans;float outscale;bool is_test;int temp_in;
+  float gain,factor;int round;bool per_vector;int per_vector_batch;
+  void *bm_gain,*bm_output,*bm_status,*bm_failures,*bm_completion;
+  int *host_any;int threads,max_blocks;const void *io;
+  float *prepared_input,*raw_output;void *scales_array,*rows_array,*any_array;
+};
+static_assert(sizeof(ManagerView)==184 && offsetof(ManagerView,round)==64 &&
+              offsetof(ManagerView,host_any)==120 && offsetof(ManagerView,io)==136 &&
+              offsetof(ManagerView,raw_output)==152 && offsetof(ManagerView,any_array)==176);
+struct Scope {
+  bool active=false,inside=false,invalid=false,audit_only=false;
+  void *private_rng=nullptr;size_t private_bytes=0;int *host_any=nullptr;
+  size_t width=0,batch=0;cudaStream_t stream=nullptr;
+  float noise=0,bound=0,res=0,asym=0,outscale=0;bool negative=false;
+  unsigned terminal=0,attempt=0,queries=0,marks=0;const void *owner=nullptr;
+  const float *mapping=nullptr;unsigned long long stats[9]{};
+  std::string native_image;
+};
+thread_local Scope scope;
+using Original=bool (*)(void*,float*,bool,bool);
+using PointerGetter=void *(*)(const void*);
+using IntGetter=int (*)(const void*);
+using DataGetter=void *(*)(void*);
+using BlockGetter=int (*)(const void*,int);
+using RandomGetter=void *(*)(void*,size_t);
+struct Native {
+  Original original=nullptr;PointerGetter context=nullptr,raw=nullptr,io=nullptr;
+  IntGetter batch=nullptr;DataGetter data_float=nullptr,data_int=nullptr;
+  BlockGetter blocks=nullptr;RandomGetter random=nullptr;std::string image;
+};
+thread_local Native native;
+constexpr char SYMBOL[]="_ZN3RPU18InputOutputManagerIfE32applyToOutputWithBoundManagementIPfEEbT_bb";
+void resolve(const void *caller_address) {
+  if(native.original)return;
+  Dl_info caller{},original{};dladdr(caller_address,&caller);
+  if(!caller.dli_fname||!std::strstr(caller.dli_fname,"rpu_base"))
+    throw std::runtime_error("Unknown original BM function caller");
+  void *h=dlopen(caller.dli_fname,RTLD_LAZY|RTLD_NOLOAD);
+  #define GET(field,type,name) native.field=reinterpret_cast<type>(h?dlsym(h,name):nullptr)
+  GET(original,Original,SYMBOL);
+  GET(context,PointerGetter,"_ZNK3RPU18InputOutputManagerIfE10getContextEv");
+  GET(raw,PointerGetter,"_ZNK3RPU18InputOutputManagerIfE12getOutBufferEv");
+  GET(io,PointerGetter,"_ZNK3RPU18InputOutputManagerIfE5getIOEv");
+  GET(batch,IntGetter,"_ZNK3RPU18InputOutputManagerIfE9getMBatchEv");
+  GET(data_float,DataGetter,"_ZN3RPU9CudaArrayIfE7getDataEv");
+  GET(data_int,DataGetter,"_ZN3RPU9CudaArrayIiE7getDataEv");
+  GET(blocks,BlockGetter,"_ZNK3RPU18InputOutputManagerIfE17getOutBlocksBatchEi");
+  GET(random,RandomGetter,"_ZN3RPU11CudaContext15getRandomStatesEm");
+  #undef GET
+  if(!native.original||!dladdr(reinterpret_cast<void*>(native.original),&original)||
+     !original.dli_fname||std::strcmp(original.dli_fname,caller.dli_fname))
+    throw std::runtime_error("Original private BM function cannot be resolved");
+  native.image=original.dli_fname;
+}
+bool view(void *owner,ManagerView &v) {
+  if(!native.context||!native.raw||!native.io||!native.batch||!native.data_float||
+     !native.data_int||!native.blocks||!native.random)return false;
+  std::memcpy(&v,owner,sizeof(v));
+  Scope &s=scope;
+  return native.image==s.native_image && native.context(owner)==v.context &&
+    native.raw(owner)==v.raw_output && native.io(owner)==v.io && native.batch(owner)==v.batch &&
+    v.context && v.io && v.raw_output && v.prepared_input && v.scales_array && v.rows_array &&
+    v.any_array && v.host_any && !v.per_vector && !v.input_trans && v.factor==2.f &&
+    v.in_size==v.temp_in && (v.in_size==128||v.in_size==256) &&
+    v.out_size==s.width && v.batch==s.batch && v.round==s.attempt &&
+    v.gain==std::ldexp(1.f,v.round-1) && v.threads==512 && v.max_blocks>0 &&
+    v.outscale==s.outscale;
+}
+}
+extern "C" int sout_bm_flags_begin(void *private_rng,size_t private_bytes,int *host_any,
+    size_t width,size_t batch,void *stream,const float *mapping,float noise,float bound,float res,
+    float outscale,float asym,int negative,float max_factor,float max_res,float inp_res,
+    const char *native_image,int audit_only) {
+  if(scope.active||!private_rng||private_bytes<48||!host_any||!width||batch<2||
+     width>SIZE_MAX/batch||!mapping||!native_image||!std::isfinite(noise)||noise<=0||
+     !std::isfinite(bound)||bound<=0||!std::isfinite(res)||res<=0||!std::isfinite(asym)||
+     !std::isfinite(outscale)||!std::isfinite(max_factor)||max_factor<=0||
+     !std::isfinite(max_res)||max_res<=0||!std::isfinite(inp_res)||inp_res<=0||
+     (negative!=0&&negative!=1))return -1;
+  cudaStreamCaptureStatus status;
+  if(cudaStreamIsCapturing(static_cast<cudaStream_t>(stream),&status)!=cudaSuccess ||
+     status!=cudaStreamCaptureStatusNone)return -1;
+  float gain=.5f;unsigned terminal=0;
+  const float res_limit=max_res/inp_res;
+  for(unsigned r=1;r<32;++r){gain*=2.f;if(gain>max_factor||gain>res_limit){terminal=r;break;}}
+  if(!terminal)return -1;
+  scope=Scope{};scope.active=true;scope.audit_only=audit_only!=0;
+  scope.private_rng=private_rng;scope.private_bytes=private_bytes;scope.host_any=host_any;
+  scope.width=width;scope.batch=batch;scope.stream=static_cast<cudaStream_t>(stream);
+  scope.mapping=mapping;scope.noise=noise;scope.bound=bound;scope.res=res;
+  scope.outscale=outscale;scope.asym=asym;scope.negative=negative;scope.terminal=terminal;
+  scope.native_image=native_image;return 0;
+}
+extern "C" int sout_bm_flags_end(unsigned long long *stats,size_t count) {
+  if(!scope.active||!stats||count!=9)return -1;
+  std::memcpy(stats,scope.stats,sizeof(scope.stats));bool invalid=scope.invalid;
+  scope=Scope{};return invalid?-1:0;
+}
+extern "C" void sout_bm_flags_host_abi(size_t *v) {
+  if(v){v[0]=sizeof(ManagerView);v[1]=offsetof(ManagerView,round);
+        v[2]=offsetof(ManagerView,host_any);v[3]=offsetof(ManagerView,raw_output);}
+}
+extern "C" const float *sout_output_mapping_query(const void *owner,size_t width,size_t batch,void *stream) {
+  using Query=const float *(*)(const void*,size_t,size_t,void*);
+  static Query original=reinterpret_cast<Query>(dlsym(RTLD_NEXT,"sout_output_mapping_query"));
+  if(!original)throw std::runtime_error("Missing original mapping query");
+  const float *mapping=original(owner,width,batch,stream);Scope &s=scope;
+  if(s.active&&mapping) {
+    if(width!=s.width||batch!=s.batch||stream!=s.stream||mapping!=s.mapping||
+       (s.owner&&owner!=s.owner)){s.invalid=true;++s.stats[6];}
+    else{s.owner=owner;++s.queries;}
+  }
+  return mapping;
+}
+extern "C" int sout_output_mapping_mark(const void *owner) {
+  using Mark=int (*)(const void*);
+  static Mark original=reinterpret_cast<Mark>(dlsym(RTLD_NEXT,"sout_output_mapping_mark"));
+  if(!original)throw std::runtime_error("Missing original mapping mark");
+  const int result=original(owner);
+  if(scope.active&&result==0&&owner==scope.owner)++scope.marks;
+  return result;
+}
+extern "C" bool sout_bm_io(void*,float*,bool,bool)
+  asm("_ZN3RPU18InputOutputManagerIfE32applyToOutputWithBoundManagementIPfEEbT_bb");
+extern "C" bool sout_bm_io(void *owner,float *output,bool trans,bool with_noise) {
+  resolve(__builtin_return_address(0));Scope &s=scope;
+  if(!s.active||s.inside)return native.original(owner,output,trans,with_noise);
+  ++s.stats[0];++s.attempt;
+  if(s.audit_only)return native.original(owner,output,trans,with_noise);
+  if(s.attempt<=2){++s.stats[4];return native.original(owner,output,trans,with_noise);}
+  if(s.attempt>=s.terminal){++s.stats[3];return native.original(owner,output,trans,with_noise);}
+  // Firsttwo original rounds establish actual owner/stream/mapped-control proof.
+  ManagerView v{};
+  if(s.invalid||trans||!with_noise||owner!=s.owner||s.queries!=s.attempt-1||
+     s.marks!=s.attempt-1||!view(owner,v)||output==v.raw_output||output==v.prepared_input) {
+    ++s.stats[5];return native.original(owner,output,trans,with_noise);
+  }
+  const int blocks=native.blocks(owner,v.batch);
+  const size_t logical=static_cast<size_t>(blocks)*v.threads;
+  if(blocks<=0||logical>s.private_bytes/48||s.width*s.batch/logical<4) {
+    ++s.stats[5];return native.original(owner,output,trans,with_noise);
+  }
+  // Exact original allocation/observer call. Existing pool does not draw or
+  // reinitialize when capacity suffices (preserved cuda_util.cu:786-824).
+  void *rng=native.random(v.context,logical);
+  auto *rows=static_cast<int*>(native.data_int(v.rows_array));
+  auto *any=static_cast<int*>(native.data_int(v.any_array));
+  auto *scales=static_cast<float*>(native.data_float(v.scales_array));
+  if(!rng||rng==s.private_rng||!rows||!any||!scales)throw std::runtime_error("Invalid original BM buffers");
+  const int threads=logical%1024==0?1024:512;
+  s.inside=true;cudaError_t e=cudaMemcpyAsync(s.private_rng,rng,logical*48,cudaMemcpyDeviceToDevice,s.stream);
+  if(e==cudaSuccess)e=static_cast<cudaError_t>(sout_flag_only(output,v.raw_output,scales,rows,any,s.private_rng,
+      s.width,s.batch,s.noise,s.bound,s.res,s.outscale,s.asym,s.mapping,s.negative?4:0,logical/threads,threads,0,s.stream));
+  if(e==cudaSuccess)e=cudaMemcpyAsync(s.host_any,any,sizeof(int),cudaMemcpyDeviceToHost,s.stream);
+  if(e==cudaSuccess)e=cudaStreamSynchronize(s.stream);
+  ++s.stats[7];s.inside=false;
+  if(e!=cudaSuccess)throw std::runtime_error("BM flags CUDA probe failed");
+  if(*s.host_any==0) {
+    ++s.stats[2];
+    // No RNGcommit, rowflags/any alreadyzero. OriginalfullADC still owns the
+    // final output, IO scratch and endpointstate; extra allocationquery draws0.
+    return native.original(owner,output,trans,with_noise);
+  }
+  if(sout_output_mapping_query(owner,s.width,s.batch,s.stream)!=s.mapping)
+    throw std::runtime_error("BM original mapping identity changed");
+  e=cudaMemcpyAsync(rng,s.private_rng,logical*48,cudaMemcpyDeviceToDevice,s.stream);
+  if(e!=cudaSuccess)throw std::runtime_error("BM flags RNGcommit failed");
+  if(sout_output_mapping_mark(owner)!=0)throw std::runtime_error("BM original mapping mark failed");
+  *v.host_any=*s.host_any; // Same original pinned CPU overflow counter.
+  ++s.stats[1];++s.stats[8];
+  // This attempt is strictly nonterminal; only its discarded output is omitted.
+  // Native input-scaling and the next complete MVM execute in their old loop.
+  return false;
+}
