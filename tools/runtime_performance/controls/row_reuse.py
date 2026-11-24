@@ -12,7 +12,7 @@ _stats=dict(reads=0,unsupported=0,created=0,invalidated=0,seen=0,original=0,subs
 _FIELDS=['seen','original','subset','unchanged','native_unsupported','cuda_errors','changed_rows']
 _last={}
 _setup_seconds=0.
-LIBRARY_SHA='d2183120ce11f57bd8272840c231b6684f331f9f9e25e4d4961a8811a01bc151'
+LIBRARY_SHA='4d5239eb1724a4530b3be74925e1256ed82323fab17ec6a9f468de6360103602'
 _BLAS_SHA=['031ce6c2cbfbb9468f040527cab5c599069ce5609e73e28f87503881063eac21','10b5e6631cf8115c661eb895ed1533826308b58f7956466f53d236a40c9b622c']
 
 def set_enabled(value):

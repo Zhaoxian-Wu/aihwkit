@@ -16,7 +16,7 @@ _caches=weakref.WeakKeyDictionary()
 _stats=dict(reads=0,unsupported=0,seen=0,discarded=0,clean_probes=0,terminal=0,
             warm=0,ABI_rejected=0,mismatch=0,probes=0,observed_any=0)
 _FIELDS=['seen','discarded','clean_probes','terminal','warm','ABI_rejected','mismatch','probes','observed_any']
-LIBRARY_SHA='02641c712d28869e918e5402ac9f2d432f92e88f02b2bc8256310cbb6e8e2cab'
+LIBRARY_SHA='3daf06bc98532a8247f59508433b2c40cc9e3573ff7f125f48646418696ac854'
 
 
 def set_enabled(enabled,*,audit_only=False):

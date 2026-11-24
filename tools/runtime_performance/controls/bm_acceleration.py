@@ -11,7 +11,7 @@ import weakref
 import torch
 from rng_jump_plan import build
 
-LIBRARY_SHA='02641c712d28869e918e5402ac9f2d432f92e88f02b2bc8256310cbb6e8e2cab'
+LIBRARY_SHA='3daf06bc98532a8247f59508433b2c40cc9e3573ff7f125f48646418696ac854'
 _library=None
 _installed=False
 _warm_one=False
