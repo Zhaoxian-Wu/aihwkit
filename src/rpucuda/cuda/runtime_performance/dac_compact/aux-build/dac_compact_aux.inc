@@ -92,8 +92,8 @@ extern "C" int sout_dac_compact_dot(const float* wt,const int* indices,const flo
   const Span out[]={{reinterpret_cast<uintptr_t>(output),batch*features*4},{reinterpret_cast<uintptr_t>(flags),4}};
   if(!ranges(input,4,out,2))return Decline;
   const auto stream=static_cast<cudaStream_t>(pointer);int e=capture_ok(stream);if(e)return e;
-  if(features==128)compact_dot_kernel<128><<<(batch+7)/8,256,0,stream>>>(wt,indices,values,counts,output,batch,flags);
-  else compact_dot_kernel<256><<<(batch+3)/4,256,0,stream>>>(wt,indices,values,counts,output,batch,flags);
+  if(features==128)compact_dot_l2hint_kernel<128><<<(batch+7)/8,256,0,stream>>>(wt,indices,values,counts,output,batch,flags);
+  else compact_dot_l2hint_kernel<256><<<(batch+3)/4,256,0,stream>>>(wt,indices,values,counts,output,batch,flags);
   return cudaGetLastError();
 }
 extern "C" int sout_dac_compact_generate(float* errors,const unsigned* counts,unsigned* flags,
