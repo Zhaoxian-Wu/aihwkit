@@ -3,6 +3,7 @@ include README.md
 include src/aihwkit/VERSION.txt
 global-include CMakeLists.txt
 include cmake/*.cmake
+recursive-include calibration *.cmake *.cpp *.py
 include cmake/Modules/*.cmake
 include src/aihwkit/simulator/rpu_base_src/*.cpp
 include src/aihwkit/simulator/rpu_base_src/*.h

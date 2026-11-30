@@ -196,6 +196,7 @@ ForwardBackwardPassIOManagedCuda<T>::operator=(ForwardBackwardPassIOManagedCuda<
   context_ = other.context_;
   other.context_ = nullptr;
   fb_pars_ = std::move(other.fb_pars_);
+  row_reuse_ = std::move(other.row_reuse_);
   return *this;
 }
 
@@ -691,12 +692,22 @@ void ForwardBackwardPassIOManagedCuda<T>::computeAnalogMVSinglePass(
     InputOutputManager<T> &iom,
     const MVParameterCuda<T> &mv_pars,
     const bool out_trans,
-    const bool transposed) {
+    const bool transposed,
+    detail::BoundManagementRowReuse *row_reuse) {
 
   // input is prepared. Now do FP MV
-  this->gemm(
-      iom.getContext(), dev_weights, iom.getInBuffer(), iom.getInSize(), iom.getInTrans(),
-      iom.getOutBuffer(), iom.getOutSize(), out_trans, iom.getMBatch(), (T)1.0, (T)0.0, transposed);
+  bool reused = false;
+  if constexpr (std::is_same<T, float>::value) {
+    if (row_reuse) {
+      reused = row_reuse->tryCompute(dev_weights, iom.getInBuffer(), iom.getOutBuffer());
+    }
+  }
+  if (!reused) {
+    this->gemm(
+        iom.getContext(), dev_weights, iom.getInBuffer(), iom.getInSize(), iom.getInTrans(),
+        iom.getOutBuffer(), iom.getOutSize(), out_trans, iom.getMBatch(), (T)1.0, (T)0.0,
+        transposed);
+  }
 
   // Add the non-idealities on the output
   auto io = iom.getIO();
@@ -738,7 +749,8 @@ bool ForwardBackwardPassIOManagedCuda<T>::computeAnalogMV(
     T *dev_weights,
     InputOutputManager<T> &iom,
     const MVParameterCuda<T> &mv_pars,
-    const bool transposed) {
+    const bool transposed,
+    detail::BoundManagementRowReuse *row_reuse) {
 
   auto mv_type = iom.getIO().mv_type;
   if (iom.getIO().isPerfect()) {
@@ -755,7 +767,7 @@ bool ForwardBackwardPassIOManagedCuda<T>::computeAnalogMV(
   }
   case AnalogMVType::OnePass: {
     // this is the standard one pass MV
-    computeAnalogMVSinglePass(dev_weights, iom, mv_pars, out_trans, transposed);
+    computeAnalogMVSinglePass(dev_weights, iom, mv_pars, out_trans, transposed, row_reuse);
     return finalizeOutput(out_values, iom, mv_pars, out_trans, transposed);
   }
 
@@ -883,7 +895,8 @@ bool ForwardBackwardPassIOManagedCuda<T>::computeAnalogMV(
 };
 
 #define OARG(NUM_T)                                                                                \
-  , const bool, NUM_T *, InputOutputManager<NUM_T> &, const MVParameterCuda<NUM_T> &, const bool
+  , const bool, NUM_T *, InputOutputManager<NUM_T> &, const MVParameterCuda<NUM_T> &, const bool,      \
+      detail::BoundManagementRowReuse *
 template class ForwardBackwardPassIOManagedCuda<float>;
 RPU_GEN_OITER_TEMPLATES(
     float, bool, ForwardBackwardPassIOManagedCuda<float>::computeAnalogMV, OARG(float));

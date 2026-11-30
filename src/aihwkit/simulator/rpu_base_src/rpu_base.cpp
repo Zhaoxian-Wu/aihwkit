@@ -7,9 +7,17 @@
 #include "rpu_base.h"
 #include "utility_functions.h"
 
+#ifdef RPU_BM_ROW_REUSE_CALIBRATED
+#include "bm_row_reuse_calibration_generated.h"
+#endif
+
 namespace py = pybind11;
 
 PYBIND11_MODULE(rpu_base, m) {
+#ifdef RPU_BM_ROW_REUSE_CALIBRATED
+  const auto &calibration = RPU::detail::compiled_bm_row_reuse_calibration;
+  RPU::detail::setBoundManagementRowReuseCalibration(calibration.data(), calibration.size());
+#endif
   m.doc() = "Bindings for the RPU simulator.";
 
   // Devices module.

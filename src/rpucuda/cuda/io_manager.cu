@@ -292,7 +292,8 @@ __global__ void kernelUpdateScaleValuesAndInitialize(
     int *any_exceeded,
     const size_t m_batch,
     const T *nm_scale_values,
-    const T reduction_due_to_bm_in) {
+    const T reduction_due_to_bm_in,
+    int *retry_candidates) {
 
   // always called when round_number>1
 
@@ -308,7 +309,11 @@ __global__ void kernelUpdateScaleValuesAndInitialize(
 
     if (idx < m_batch) {
 
-      if (exceeded_values[idx] > 0) {
+      const bool exceeded = exceeded_values[idx] > 0;
+      if (retry_candidates) {
+        retry_candidates[idx] = exceeded;
+      }
+      if (exceeded) {
         if (reread_nm_scales) {
           T nmsc = nm_scale_values[idx];
           scale_values[idx] = nmsc > (T)0.0 ? nmsc * bm_scale : bm_scale;
@@ -810,7 +815,8 @@ template <typename T> void InputOutputManager<T>::releaseBuffer() {
 
 template <typename T>
 template <typename InputIteratorT>
-void InputOutputManager<T>::applyToInputWithBoundManagement(InputIteratorT dev_input) {
+void InputOutputManager<T>::applyToInputWithBoundManagement(
+    InputIteratorT dev_input, int *retry_candidates) {
 
   cudaStream_t s = context_->getStream();
   const int m_batch = temp_m_batch_;
@@ -899,7 +905,8 @@ void InputOutputManager<T>::applyToInputWithBoundManagement(InputIteratorT dev_i
           dev_any_exceeded_->getData(), m_batch, nm_scale_values,
           // With NM the kernel rebuilds the absolute scale from the NM value. Without NM it
           // multiplies the previous scale, so only the incremental factor must be applied.
-          nm_scale_values ? reduction_due_to_bound_management_ : bound_management_factor_);
+          nm_scale_values ? reduction_due_to_bound_management_ : bound_management_factor_,
+          retry_candidates);
     }
 
     // run
@@ -914,7 +921,7 @@ void InputOutputManager<T>::applyToInputWithBoundManagement(InputIteratorT dev_i
 
 template <typename T>
 template <typename InputIteratorT>
-void InputOutputManager<T>::applyToInput(InputIteratorT dev_input) {
+void InputOutputManager<T>::applyToInput(InputIteratorT dev_input, int *retry_candidates) {
   if (io_->isPerfect()) {
     // short-cut (still need to copy though to apply the iterator)
     const int m_batch = temp_m_batch_;
@@ -924,7 +931,7 @@ void InputOutputManager<T>::applyToInput(InputIteratorT dev_input) {
     return;
   }
   if (io_->bound_management != BoundManagementType::None) {
-    applyToInputWithBoundManagement(dev_input);
+    applyToInputWithBoundManagement(dev_input, retry_candidates);
   } else {
     cudaStream_t s = context_->getStream();
     const int m_batch = temp_m_batch_;
@@ -1124,28 +1131,30 @@ void InputOutputManager<T>::loadExtra(
 
 // init necessary templates..
 #define OARG(NUM_T) , const bool, const bool
+#define RETRY_ARG , int *
 #define IARG(NUM_T)                                                                                \
   , const IOMetaParameter<NUM_T> &, const int, const int, const bool, const NUM_T, const bool
 
 template class InputOutputManager<float>;
-RPU_GEN_IITER_TEMPLATES(float, void, InputOutputManager<float>::applyToInput, );
+RPU_GEN_IITER_TEMPLATES(float, void, InputOutputManager<float>::applyToInput, RETRY_ARG);
 RPU_GEN_IITER_TEMPLATES(float, void, InputOutputManager<float>::initWithInput, IARG(float));
 RPU_GEN_OITER_TEMPLATES(float, bool, InputOutputManager<float>::applyToOutput, OARG(float));
 
 #ifdef RPU_USE_DOUBLE
 template class InputOutputManager<double>;
-RPU_GEN_IITER_TEMPLATES(double, void, InputOutputManager<double>::applyToInput, );
+RPU_GEN_IITER_TEMPLATES(double, void, InputOutputManager<double>::applyToInput, RETRY_ARG);
 RPU_GEN_IITER_TEMPLATES(double, void, InputOutputManager<double>::initWithInput, IARG(double));
 RPU_GEN_OITER_TEMPLATES(double, bool, InputOutputManager<double>::applyToOutput, OARG(double));
 #endif
 #ifdef RPU_USE_FP16
 template class InputOutputManager<half_t>;
-RPU_GEN_IITER_TEMPLATES(half_t, void, InputOutputManager<half_t>::applyToInput, );
+RPU_GEN_IITER_TEMPLATES(half_t, void, InputOutputManager<half_t>::applyToInput, RETRY_ARG);
 RPU_GEN_IITER_TEMPLATES(half_t, void, InputOutputManager<half_t>::initWithInput, IARG(half_t));
 RPU_GEN_OITER_TEMPLATES(half_t, bool, InputOutputManager<half_t>::applyToOutput, OARG(half_t));
 #endif
 
 #undef OARG
+#undef RETRY_ARG
 #undef IARG
 
 #undef RPU_IO_USE_SINGLE_BATCH_VERSION

@@ -222,6 +222,7 @@ compilation process:
 Flag                        Description                                       Default
 ==========================  ================================================  ==============
 ``USE_CUDA``                Build with CUDA support                           ``OFF``
+``RPU_CALIBRATE``           Run build-time device calibration                 ``OFF``
 ``BUILD_TEST``              Build the C++ test binaries                       ``OFF``
 ``RPU_BLAS``                BLAS backend of choice (``OpenBLAS`` or ``MKL``)  ``OpenBLAS``
 ``RPU_USE_FASTMOD``         Use fast mod                                      ``ON``
@@ -243,6 +244,45 @@ example, for compiling and installing with CUDA support::
 or if using ``cmake`` directly::
 
     build$ cmake -DUSE_CUDA=ON -DRPU_CUDA_ARCHITECTURES="60;70" ..
+
+Build-time calibration for CUDA bound management
+""""""""""""""""""""""""""""""""""""""""""""""""""
+
+Pass ``-DRPU_CALIBRATE=ON`` to enable all registered calibration probes that
+apply to the configured build. For a local CUDA build, the row-reuse probe
+times full and compact GEMM retries on the visible GPUs and embeds a row limit
+for each measured shape and GPU. The runtime uses a measured limit when the
+GPU, CUDA driver API version, and cuBLAS version match. The usual runtime policy
+handles inconclusive measurements, other shapes, unmatched devices, and builds
+without a GPU.
+The exact FP32 arithmetic and workspace checks apply with either policy.
+
+The probe is opt-in and runs when the calibration header is generated. To
+measure again, use a fresh build directory or remove the header under
+``calibration/generated/bm_row_reuse`` in the build directory. The target
+``rpu_calibrate_bm_row_reuse`` generates the header without rebuilding its
+consumer.
+
+Adding a device calibration probe
+""""""""""""""""""""""""""""""
+
+Keep each probe in its own subdirectory of ``calibration/`` and register it in
+``calibration/CMakeLists.txt`` with the shared build entry point.
+
+.. code-block:: cmake
+
+    rpu_add_device_calibration(bm_row_reuse rpu_base bm_row_reuse/probe.cpp
+      RPU_GPU torch_cpu torch_cuda c10_cuda c10)
+
+The arguments are the calibration name, its CMake consumer target, the probe
+source, and the libraries needed by the probe. The pybind11 module
+``_rpu_<name>_probe`` exports ``calibrate()``, which returns the generated C++
+header as a string. The shared runner loads PyTorch and publishes the header
+after a successful probe. The consumer includes
+``<name>_calibration_generated.h`` when ``RPU_<NAME>_CALIBRATED`` is defined.
+Each probe owns its measurements and generated format. The runtime consumer
+checks whether the result applies to the current device and selects its
+fallback policy when needed.
 
 Passing other ``cmake`` flags
 """""""""""""""""""""""""""""

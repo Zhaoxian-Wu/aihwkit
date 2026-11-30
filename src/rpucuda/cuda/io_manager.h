@@ -35,7 +35,9 @@ public:
       const T add_out_scale = 1.0,
       const bool is_test = false); // additional output scaling (takes add_out_scale*io->out_scale)
 
-  template <typename InputIteratorT> void applyToInput(InputIteratorT dev_input);
+  // The optional mask receives the rows whose scale is updated for a shared BM retry.
+  template <typename InputIteratorT>
+  void applyToInput(InputIteratorT dev_input, int *retry_candidates = nullptr);
 
   template <typename OutputIteratorT>
   bool applyToOutput(
@@ -110,7 +112,8 @@ private:
   void setInSize(int in_size);
   void setOutSize(int out_size);
 
-  template <typename InputIteratorT> void applyToInputWithBoundManagement(InputIteratorT dev_input);
+  template <typename InputIteratorT>
+  void applyToInputWithBoundManagement(InputIteratorT dev_input, int *retry_candidates);
 
   template <typename OutputIteratorT>
   bool applyToOutputWithBoundManagement(

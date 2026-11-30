@@ -9,6 +9,7 @@ project(aihwkit C CXX)
 option(BUILD_TEST "Build C++ test binaries" OFF)
 option(BUILD_EXTENSION "Build additional C++ tools" OFF)
 option(USE_CUDA "Build with CUDA support" $ENV{USE_CUDA})
+option(RPU_CALIBRATE "Run device calibration during the build" OFF)
 
 # experimental precision flags
 option(RPU_USE_FP16 "EXPERIMENTAL: Build FP16 support (only available with CUDA)" OFF)
@@ -154,6 +155,9 @@ endif(USE_CUDA)
 
 # Add aihwkit targets.
 add_subdirectory(src/aihwkit/simulator)
+if(RPU_CALIBRATE)
+  add_subdirectory(calibration)
+endif()
 
 # Add extension targets.
 if (BUILD_EXTENSION)
