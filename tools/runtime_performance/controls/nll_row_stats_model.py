@@ -119,6 +119,8 @@ def cross_entropy(input,target,weight=None,size_average=None,ignore_index=-100,r
         and isinstance(input,torch.Tensor) and isinstance(target,torch.Tensor)
         and input.is_cuda and input.dtype==torch.float32 and input.ndim==2
         and input.is_contiguous() and input.shape[1]==128256 and 0<input.shape[0]<=81920
+        # A contiguous view can start at an unaligned storage offset.
+        and (not _row_stats_enabled or input.data_ptr() % 16 == 0)
         and target.is_cuda and target.device==input.device and target.dtype==torch.int64
         and target.ndim==1 and target.shape[0]==input.shape[0] and target.is_contiguous()
         and weight is None and size_average is None and reduce is None
