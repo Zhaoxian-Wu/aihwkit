@@ -103,4 +103,3 @@ extern "C" int sout_final_adc_counts(unsigned long long *output,size_t count) {
   if(!output||count!=10)return -1;
   std::memcpy(output,final_adc.counts,sizeof(final_adc.counts));return 0;
 }
-

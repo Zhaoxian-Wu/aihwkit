@@ -15,4 +15,3 @@ def counters():
  v=(C.c_ulonglong*10)();assert lib.sout_final_adc_counts(v,10)==0
  return dict(zip(_fields,v))
 assert lib.sout_final_adc_state()==0
-

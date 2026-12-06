@@ -40,4 +40,3 @@ def set_variant(value):
  assert variant()==value
 assert variant()==4
 assert lib.sout_final_adc_state()==0
-
