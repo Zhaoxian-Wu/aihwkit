@@ -16,26 +16,18 @@ static void check(bool condition, const char *message) {
   }
 }
 
-// The same driver compiles on the unchanged baseline, where enabling the new
-// strategy is a no-op and the output assertions reproduce the legacy failure.
-template <typename IO>
-auto enablePerVector(IO &io, int) -> decltype(io.bm_per_vector = true, bool()) {
-  io.bm_per_vector = true;
-  return true;
-}
-template <typename IO> bool enablePerVector(IO &, ...) { return false; }
-
 int run() {
   CudaContext context(0, false);
   InputOutputManager<float> iom(&context, 1, 1);
   IOMetaParameter<float> io;
-  bool per_vector = enablePerVector(io, 0);
   io.bound_management = BoundManagementType::Iterative;
   io.noise_management = NoiseManagementType::AbsMax;
   io.inp_res = io.out_res = io.out_noise = 0;
   io.out_bound = 1;
   const float inputs[] = {1, 1, 1};
   CudaArray<float> input(&context, 3, inputs), output(&context, 3);
+  CudaArray<int> full_product_required(&context, 1);
+  full_product_required.setConst(1);
   output.setConst(-99);
   iom.initWithInput(input.getDataConst(), io, 1, 3);
   // Row 0 passes once. Inject late clipping into it at round 10; row 1
@@ -46,11 +38,20 @@ int run() {
                    round == 1 ? 2.f : .375f};
     CUDA_CALL(cudaMemcpyAsync(iom.getOutBuffer(), raw, sizeof(raw), cudaMemcpyHostToDevice,
                               context.getStream()));
+    if (round == 1) {
+      check(!iom.applyToOutput(output.getData(), false, true, full_product_required.getDataConst()),
+            "a rejected raw product completed the read");
+      state_t rejected;
+      iom.dumpExtra(rejected, "io");
+      check(rejected.at("io.bm_status") == std::vector<double>({0, 0, 0}) &&
+                rejected.at("io.bm_failures") == std::vector<double>({0, 0, 0}),
+            "a rejected raw product changed retry state before the full product");
+    }
     bool done = iom.applyToOutput(output.getData());
     check(done == (round == 11), "unexpected global termination");
     float published[3];
     output.copyTo(published);
-    if (!done && per_vector) {
+    if (!done) {
       check(published[0] == -99, "an intermediate attempt was published");
     }
   }
@@ -84,7 +85,6 @@ static void checkLayouts() {
       CudaContext context(0, false);
       InputOutputManager<float> iom(&context, 2, 2);
       IOMetaParameter<float> io;
-      enablePerVector(io, 0);
       io.bound_management = BoundManagementType::Iterative;
       io.noise_management = NoiseManagementType::AbsMax;
       io.inp_res = io.out_res = io.out_noise = 0;
@@ -137,7 +137,6 @@ static void checkOverlappingForwardBuffers() {
   InputOutputManager<float> iom(&context, 2, 2);
   ForwardBackwardPassIOManagedCuda<float> pass(&context, 2, 2);
   IOMetaParameter<float> io;
-  enablePerVector(io, 0);
   io.bound_management = BoundManagementType::Iterative;
   io.noise_management = NoiseManagementType::AbsMax;
   io.inp_res = io.out_res = io.out_noise = 0;

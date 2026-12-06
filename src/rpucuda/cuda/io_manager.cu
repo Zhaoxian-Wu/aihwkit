@@ -300,8 +300,7 @@ __global__ void kernelUpdateScaleValuesAndInitialize(
     int *any_exceeded,
     const size_t m_batch,
     const T *nm_scale_values,
-    const T reduction_due_to_bm_in,
-    int *retry_candidates) {
+    const T reduction_due_to_bm_in) {
 
   // always called when round_number>1
 
@@ -317,11 +316,7 @@ __global__ void kernelUpdateScaleValuesAndInitialize(
 
     if (idx < m_batch) {
 
-      const bool exceeded = exceeded_values[idx] > 0;
-      if (retry_candidates) {
-        retry_candidates[idx] = exceeded;
-      }
-      if (exceeded) {
+      if (exceeded_values[idx] > 0) {
         if (reread_nm_scales) {
           T nmsc = nm_scale_values[idx];
           scale_values[idx] = nmsc > (T)0.0 ? nmsc * bm_scale : bm_scale;
@@ -353,7 +348,7 @@ __device__ void finishPerVectorAttempt(const PerVectorReadFinish<T> &tile, int64
     } else if (tile.resolution_limit >= (T)0.0 && tile.gain[i] > tile.resolution_limit) {
       tile.status[i] = 3;
     } else {
-      atomicExch(tile.pending, 1);
+      atomicAdd(tile.pending, 1);
     }
   }
   if (tile.status[i] != 0) {
@@ -361,8 +356,17 @@ __device__ void finishPerVectorAttempt(const PerVectorReadFinish<T> &tile, int64
   }
 }
 
-template <typename T> __global__ void kernelFinishPerVectorAttempt(PerVectorReadFinish<T> tile) {
+template <typename T>
+__global__ void kernelFinishPerVectorAttempt(
+    PerVectorReadFinish<T> tile, const int *full_product_required) {
   const auto i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (full_product_required && *full_product_required) {
+    if (i == 0) {
+      // Report the product fallback in the existing round-completion readback.
+      *tile.pending = -1;
+    }
+    return;
+  }
   finishPerVectorAttempt(tile, i);
 }
 
@@ -765,7 +769,12 @@ __global__ void kernelOutputBoundManagementBatch(
     const bool bm_test_negative_bound,
     const T asymmetry,
     curandState *random_states,
-    const int *completed = nullptr) {
+    const int *completed = nullptr,
+    const int *full_product_required = nullptr) {
+
+  if (full_product_required && *full_product_required) {
+    return;
+  }
 
   outputBoundManagementBatch(
       output, input, size, m_batch, trans_in, scale_values, exceeded_values_out, any_exceeded_out,
@@ -881,11 +890,7 @@ void InputOutputManager<T>::initWithInput(
 
   // save for apply
   io_ = &io;
-  per_vector_bm_ = io.bm_per_vector && !io.isPerfect() &&
-                   (io.bound_management == BoundManagementType::Iterative ||
-                    io.bound_management == BoundManagementType::IterativeWorstCase) &&
-                   (io.mv_type == AnalogMVType::OnePass ||
-                    io.mv_type == AnalogMVType::PosNegSeparate);
+  per_vector_bm_ = io.usesPerVectorBoundManagement();
   bm_direct_output_ = nullptr;
   temp_trans_ = input_trans;
   temp_m_batch_ = m_batch;
@@ -1063,7 +1068,7 @@ void InputOutputManager<T>::applyPerVectorDac(InputIteratorT dev_input, bool ski
 template <typename T>
 template <typename InputIteratorT>
 void InputOutputManager<T>::applyToInputWithBoundManagement(
-    InputIteratorT dev_input, bool prepare_only, int *retry_candidates) {
+    InputIteratorT dev_input, bool prepare_only) {
   cudaStream_t s = context_->getStream();
   const int m_batch = temp_m_batch_;
   (void)RPU::cuda::checkedPositiveSize(m_batch, "input-bound batch");
@@ -1111,8 +1116,7 @@ void InputOutputManager<T>::applyToInputWithBoundManagement(
           dev_any_exceeded_->getData(), m_batch, nm_scale_values,
           // With NM the kernel rebuilds the absolute scale from the NM value. Without NM it
           // multiplies the previous scale, so only the incremental factor must be applied.
-          nm_scale_values ? reduction_due_to_bound_management_ : bound_management_factor_,
-          retry_candidates);
+          nm_scale_values ? reduction_due_to_bound_management_ : bound_management_factor_);
     }
 
     // run
@@ -1147,7 +1151,7 @@ void InputOutputManager<T>::applyBatchedPerVectorInput(
 
 template <typename T>
 template <typename InputIteratorT>
-void InputOutputManager<T>::applyToInput(InputIteratorT dev_input, int *retry_candidates) {
+void InputOutputManager<T>::applyToInput(InputIteratorT dev_input) {
   if (io_->isPerfect()) {
     // short-cut (still need to copy though to apply the iterator)
     const int m_batch = temp_m_batch_;
@@ -1157,7 +1161,7 @@ void InputOutputManager<T>::applyToInput(InputIteratorT dev_input, int *retry_ca
     return;
   }
   if (io_->bound_management != BoundManagementType::None) {
-    applyToInputWithBoundManagement(dev_input, false, retry_candidates);
+    applyToInputWithBoundManagement(dev_input, false);
   } else {
     cudaStream_t s = context_->getStream();
     const int m_batch = temp_m_batch_;
@@ -1197,7 +1201,8 @@ void InputOutputManager<T>::applyToInput(InputIteratorT dev_input, int *retry_ca
 template <typename T>
 void InputOutputManager<T>::applyPerVectorOutput(
     const bool out_trans, const bool with_out_noise, int *pending, T *output,
-    PerVectorReadFinish<T> *deferred, PerVectorReadAdc<T> *deferred_adc) {
+    PerVectorReadFinish<T> *deferred, PerVectorReadAdc<T> *deferred_adc,
+    const int *full_product_required) {
   const int m_batch = temp_m_batch_;
   const size_t output_size = static_cast<size_t>(out_size_);
   const int nblocks_om_batch = getOutBlocksBatch(m_batch);
@@ -1219,7 +1224,7 @@ void InputOutputManager<T>::applyPerVectorOutput(
         output, temp_output_applied_, out_size_, m_batch, out_trans, dev_scale_values_->getData(),
         dev_bound_exceeded_->getData(), nullptr, noise, -io_->out_bound, io_->out_bound,
         io_->out_res, io_->out_sto_round, temp_out_scale_, io_->bm_test_negative_bound,
-        io_->out_asymmetry, random, dev_bm_status_->getData());
+        io_->out_asymmetry, random, dev_bm_status_->getData(), full_product_required);
   }
   const PerVectorReadFinish<T> finish{
       dev_bound_exceeded_->getData(), dev_bm_status_->getData(), dev_bm_failures_->getData(),
@@ -1231,16 +1236,18 @@ void InputOutputManager<T>::applyPerVectorOutput(
     return;
   }
   if (pending == dev_any_exceeded_->getData()) {
-    // The serial path uses a tile-local pending flag.
+    // The serial path uses a tile-local pending count.
     dev_any_exceeded_->setConst(0);
   }
-  kernelFinishPerVectorAttempt<<<context_->getNBlocks(m_batch, nthreads_), nthreads_, 0, s>>>(finish);
+  kernelFinishPerVectorAttempt<<<context_->getNBlocks(m_batch, nthreads_), nthreads_, 0, s>>>(
+      finish, full_product_required);
 }
 
 template <typename T>
 template <typename OutputIteratorT>
 bool InputOutputManager<T>::applyToOutputWithBoundManagement(
-    OutputIteratorT dev_output, const bool out_trans, const bool with_out_noise) {
+    OutputIteratorT dev_output, const bool out_trans, const bool with_out_noise,
+    const int *full_product_required) {
 
   cudaStream_t s = context_->getStream();
   const int m_batch = temp_m_batch_;
@@ -1258,7 +1265,8 @@ bool InputOutputManager<T>::applyToOutputWithBoundManagement(
       output = dev_bm_output_->getData();
     }
     int *pending = dev_any_exceeded_->getData();
-    applyPerVectorOutput(out_trans, with_out_noise, pending, output);
+    applyPerVectorOutput(
+        out_trans, with_out_noise, pending, output, nullptr, nullptr, full_product_required);
     dev_any_exceeded_->copyTo(h_exceeded_);
     if (*h_exceeded_ != 0) {
       return false;
@@ -1301,7 +1309,8 @@ bool InputOutputManager<T>::applyToOutputWithBoundManagement(
 template <typename T>
 template <typename OutputIteratorT>
 bool InputOutputManager<T>::applyToOutput(
-    OutputIteratorT dev_output, const bool out_trans, const bool with_out_noise) {
+    OutputIteratorT dev_output, const bool out_trans, const bool with_out_noise,
+    const int *full_product_required) {
 
   if (io_->isPerfect()) {
     // short-cut (still need to copy though to apply the iterator)
@@ -1317,7 +1326,8 @@ bool InputOutputManager<T>::applyToOutput(
   if (io_->bound_management != BoundManagementType::None) {
 
     // bound management
-    return applyToOutputWithBoundManagement(dev_output, out_trans, with_out_noise);
+    return applyToOutputWithBoundManagement(
+        dev_output, out_trans, with_out_noise, full_product_required);
 
   } else {
 
@@ -1475,8 +1485,7 @@ void reduceTileReads(
 }
 
 // init necessary templates..
-#define OARG(NUM_T) , const bool, const bool
-#define RETRY_ARG , int *
+#define OARG(NUM_T) , const bool, const bool, const int *
 #define IARG(NUM_T)                                                                                \
   , const IOMetaParameter<NUM_T> &, const int, const int, const bool, const NUM_T, const bool,        \
       NUM_T *, NUM_T *, const NUM_T *
@@ -1490,7 +1499,7 @@ template void applyPerVectorAdcGroup<float>(
 template void finishPerVectorReadGroup<float>(
     const PerVectorReadFinishGroup<float> &, int, int, cudaStream_t);
 template class InputOutputManager<float>;
-RPU_GEN_IITER_TEMPLATES(float, void, InputOutputManager<float>::applyToInput, RETRY_ARG);
+RPU_GEN_IITER_TEMPLATES(float, void, InputOutputManager<float>::applyToInput, );
 RPU_GEN_IITER_TEMPLATES(float, void, InputOutputManager<float>::initWithInput, IARG(float));
 RPU_GEN_OITER_TEMPLATES(float, bool, InputOutputManager<float>::applyToOutput, OARG(float));
 
@@ -1502,7 +1511,7 @@ template void applyPerVectorAdcGroup<double>(
 template void finishPerVectorReadGroup<double>(
     const PerVectorReadFinishGroup<double> &, int, int, cudaStream_t);
 template class InputOutputManager<double>;
-RPU_GEN_IITER_TEMPLATES(double, void, InputOutputManager<double>::applyToInput, RETRY_ARG);
+RPU_GEN_IITER_TEMPLATES(double, void, InputOutputManager<double>::applyToInput, );
 RPU_GEN_IITER_TEMPLATES(double, void, InputOutputManager<double>::initWithInput, IARG(double));
 RPU_GEN_OITER_TEMPLATES(double, bool, InputOutputManager<double>::applyToOutput, OARG(double));
 #endif
@@ -1514,13 +1523,12 @@ template void applyPerVectorAdcGroup<half_t>(
 template void finishPerVectorReadGroup<half_t>(
     const PerVectorReadFinishGroup<half_t> &, int, int, cudaStream_t);
 template class InputOutputManager<half_t>;
-RPU_GEN_IITER_TEMPLATES(half_t, void, InputOutputManager<half_t>::applyToInput, RETRY_ARG);
+RPU_GEN_IITER_TEMPLATES(half_t, void, InputOutputManager<half_t>::applyToInput, );
 RPU_GEN_IITER_TEMPLATES(half_t, void, InputOutputManager<half_t>::initWithInput, IARG(half_t));
 RPU_GEN_OITER_TEMPLATES(half_t, bool, InputOutputManager<half_t>::applyToOutput, OARG(half_t));
 #endif
 
 #undef OARG
-#undef RETRY_ARG
 #undef IARG
 
 #undef RPU_IO_USE_SINGLE_BATCH_VERSION

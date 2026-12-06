@@ -7,6 +7,7 @@
 """Symmetric native forward and backward bound-management tests."""
 
 from copy import deepcopy
+from pickle import dumps, loads
 from typing import Literal
 
 import pytest
@@ -14,6 +15,7 @@ import torch
 from torch.testing import assert_close
 
 from aihwkit.nn import AnalogConv2d
+from aihwkit.simulator import rpu_base
 from aihwkit.simulator.configs import SingleRPUConfig
 from aihwkit.simulator.configs.devices import ConstantStepDevice
 from aihwkit.simulator.parameters import (
@@ -96,6 +98,17 @@ def _run(
         result = tile.backward(values)
     result = result.cpu()
     return result.T.contiguous() if trans else result
+
+
+@pytest.mark.parametrize("saved_value", [False, True])
+def test_retired_per_vector_option_is_discarded_on_load(saved_value: bool) -> None:
+    config = SingleRPUConfig(forward=_io(BM.ITERATIVE_WORST_CASE))
+    config.forward.__dict__["bm_per_vector"] = saved_value
+    restored = loads(dumps(config))
+    assert not hasattr(restored.forward, "bm_per_vector")
+    assert restored.forward.bound_management is BM.ITERATIVE_WORST_CASE
+    restored.as_bindings()
+    assert not hasattr(rpu_base.devices.AnalogTileInputOutputParameter(), "bm_per_vector")
 
 
 @pytest.mark.parametrize("direction", DIRECTIONS)

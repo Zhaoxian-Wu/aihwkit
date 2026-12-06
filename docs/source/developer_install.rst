@@ -250,12 +250,12 @@ Build-time calibration for CUDA bound management
 
 Pass ``-DRPU_CALIBRATE=ON`` to enable all registered calibration probes that
 apply to the configured build. For a local CUDA build, the row-reuse probe
-times full and compact GEMM retries on the visible GPUs and embeds a row limit
+times full GEMM and sparse row retries on the visible GPUs and embeds a row limit
 for each measured shape and GPU. The runtime uses a measured limit when the
 GPU, CUDA driver API version, and cuBLAS version match. The usual runtime policy
 handles inconclusive measurements, other shapes, unmatched devices, and builds
 without a GPU.
-The exact FP32 arithmetic and workspace checks apply with either policy.
+The exact FP32 arithmetic and shape checks apply with either policy.
 
 The probe is opt-in and runs when the calibration header is generated. To
 measure again, use a fresh build directory or remove the header under

@@ -45,7 +45,7 @@ def test_forward_bm_row_reuse_preserves_retry_results(retry: str) -> None:
     restored = (weights * signal[:, None]).sum(dim=0, dtype=torch.float64)
     restored = restored.to(device=candidate.device, dtype=torch.float32)
     if retry == "staggered":
-        # Both rows clip initially. The shorter row finishes on the first retry.
+        # The shorter rows finish on the first retry, leaving one pending row.
         short_features = 48
         short_restored = (weights[:short_features] * signal[:short_features, None]).sum(
             dim=0, dtype=torch.float64
@@ -63,6 +63,8 @@ def test_forward_bm_row_reuse_preserves_retry_results(retry: str) -> None:
         inputs.zero_()
         inputs[active] = signal
         if retry == "staggered":
+            inputs[1, :4] = signal[:4]
+            inputs[2:9, :short_features] = signal[:short_features]
             inputs[-1, :short_features] = signal[:short_features]
         expected = reference.joint_forward(inputs.T.contiguous()).T
         actual = candidate.joint_forward(inputs)
@@ -70,6 +72,13 @@ def test_forward_bm_row_reuse_preserves_retry_results(retry: str) -> None:
             assert torch.count_nonzero(actual) == 0
         else:
             assert_close(actual[active], restored.expand_as(actual[active]), rtol=0, atol=0)
+        key = "rpucuda.f_iom.bm_completion_round"
+        rounds = candidate.tile.dump_extra()[key]
+        assert rounds == reference.tile.dump_extra()[key]
         if retry == "staggered":
             assert_close(actual[-1], short_restored, rtol=0, atol=0)
+            assert torch.count_nonzero(actual[1]) == width
+            assert rounds[0] > rounds[-1] == 2
+            assert rounds[1] == 1
+            assert rounds[2:9] == [2] * 7
         assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))

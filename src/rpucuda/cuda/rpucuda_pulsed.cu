@@ -582,10 +582,8 @@ template <typename T> void RPUCudaPulsed<T>::applyWeightUpdate(T *dw_and_current
 
 template <typename T> bool RPUCudaPulsed<T>::supportsBatchedRead(bool backward) {
   const auto &io = backward ? getMetaPar().b_io : getMetaPar().f_io;
-  return this->hasInternalContext() && !io.isPerfect() && io.bm_per_vector &&
-         io.mv_type == AnalogMVType::OnePass &&
-         (io.bound_management == BoundManagementType::Iterative ||
-          io.bound_management == BoundManagementType::IterativeWorstCase);
+  return this->hasInternalContext() && io.mv_type == AnalogMVType::OnePass &&
+         io.usesPerVectorBoundManagement();
 }
 
 template <typename T>

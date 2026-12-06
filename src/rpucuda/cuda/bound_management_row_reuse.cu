@@ -20,12 +20,14 @@ namespace {
 constexpr int threads = 256;
 constexpr int lanes = 32;
 constexpr int max_changed_rows = 4096;
+constexpr int portable_changed_rows = 8;
 constexpr int max_features = 256;
 constexpr size_t min_gemm_products = size_t{1} << 35;
-constexpr size_t max_compact_elements = (32 * 1024 * 1024) / sizeof(float);
+constexpr size_t max_sparse_elements = (32 * 1024 * 1024) / sizeof(float);
 constexpr int changed_count = 0;
 constexpr int invalid_data = 1;
-constexpr int result_size = 2;
+constexpr int full_product_required = 2;
+constexpr int result_size = 3;
 
 const BoundManagementRowReuseCalibration *calibration = nullptr;
 size_t calibration_size = 0;
@@ -69,7 +71,7 @@ __global__ void checkWeightsAndCaptureInput(
     const float *input,
     size_t input_size,
     float *snapshot,
-    int *invalid) {
+    int *result) {
   bool invalid_value = false;
   const size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
   const size_t stride = gridDim.x * blockDim.x;
@@ -85,16 +87,18 @@ __global__ void checkWeightsAndCaptureInput(
     invalid_value |= !isOnExactGrid(value);
   }
   if (__syncthreads_or(invalid_value) && threadIdx.x == 0) {
-    atomicExch(invalid, 1);
+    atomicExch(result + invalid_data, 1);
+    atomicExch(result + full_product_required, 1);
   }
 }
 
 __global__ void findChangedRows(
     float *snapshot,
     const float *input,
-    const int *candidates,
+    const int *status,
     int batch,
     int features,
+    int row_limit,
     int *rows,
     int *result) {
   constexpr int rows_per_block = threads / lanes;
@@ -104,7 +108,9 @@ __global__ void findChangedRows(
   const int row = blockIdx.x * rows_per_block + warp;
   bool different = false;
   bool invalid_value = false;
-  if (row < batch && candidates[row]) {
+  // Completed vectors have published their result. A pending vector can
+  // reuse its raw product if the newly prepared DAC row matches the snapshot.
+  if (row < batch && status[row] == 0) {
     for (int feature = lane; feature < features; feature += lanes) {
       const size_t index = static_cast<size_t>(row) * features + feature;
       const float previous = snapshot[index];
@@ -122,6 +128,7 @@ __global__ void findChangedRows(
   if (threadIdx.x == 0) {
     if (block_invalid) {
       atomicExch(result + invalid_data, 1);
+      atomicExch(result + full_product_required, 1);
     }
     int total = 0;
 #pragma unroll
@@ -130,6 +137,9 @@ __global__ void findChangedRows(
       total += changed[i];
     }
     start = total ? atomicAdd(result + changed_count, total) : 0;
+    if (start + total > row_limit) {
+      atomicExch(result + full_product_required, 1);
+    }
   }
   __syncthreads();
   if (lane == 0 && row_changed) {
@@ -145,28 +155,32 @@ bool overlaps(const float *first, size_t first_size, const float *second, size_t
              : (first_address - second_address) / sizeof(float) < second_size;
 }
 
-__global__ void gatherRows(
-    const float *input, const int *rows, float *compact, int features, int elements) {
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < elements;
-       i += gridDim.x * blockDim.x) {
-    const size_t row = rows[i / features];
-    compact[i] = input[row * features + i % features];
+__global__ void recomputeChangedRows(
+    const float *weights, const float *input, const int *rows, float *output, int features,
+    int width, int row_limit, int *result) {
+  const int count = result[changed_count];
+  if (count > row_limit || result[invalid_data]) {
+    return;
   }
-}
-
-__global__ void scatterRows(
-    const float *compact, const int *rows, float *output, int width, int elements, int *invalid) {
+  const int blocks_per_row = (width - 1) / blockDim.x + 1;
   bool has_zero = false;
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < elements;
-       i += gridDim.x * blockDim.x) {
-    const size_t row = rows[i / width];
-    const float value = compact[i];
-    output[row * width + i % width] = value;
-    has_zero |= value == 0.0f;
+  for (size_t block = blockIdx.x; block < static_cast<size_t>(count) * blocks_per_row;
+       block += gridDim.x) {
+    const size_t row = rows[block / blocks_per_row];
+    const size_t column = (block % blocks_per_row) * blockDim.x + threadIdx.x;
+    if (column < static_cast<size_t>(width)) {
+      float value = 0.0f;
+      for (int feature = 0; feature < features; ++feature) {
+        value += input[row * features + feature] *
+                 weights[static_cast<size_t>(feature) * width + column];
+      }
+      output[row * width + column] = value;
+      has_zero |= value == 0.0f;
+    }
   }
   // Let the full GEMM produce exact zeros so the sign bit follows its epilogue.
   if (__syncthreads_or(has_zero) && threadIdx.x == 0) {
-    atomicExch(invalid, 1);
+    atomicExch(result + full_product_required, 1);
   }
 }
 
@@ -186,15 +200,15 @@ BoundManagementRowReuseDevice getBoundManagementRowReuseDevice(const CudaContext
 int getBoundManagementRowReuseMaxRows(const std::array<int, 3> &shape) {
   const auto [batch, features, width] = shape;
   const auto row_elements = static_cast<size_t>(width) + features;
-  const int workspace_limit = static_cast<int>(max_compact_elements / row_elements);
-  return std::min({batch / 8, max_changed_rows, workspace_limit});
+  const int size_limit = static_cast<int>(max_sparse_elements / row_elements);
+  return std::min({batch / 8, max_changed_rows, size_limit});
 }
 
 int getPortableBoundManagementRowReuseLimit(const std::array<int, 3> &shape) {
   const auto [batch, features, width] = shape;
   const auto outputs = static_cast<size_t>(batch) * width;
   return outputs >= (min_gemm_products + features - 1) / features
-             ? getBoundManagementRowReuseMaxRows(shape)
+             ? std::min(portable_changed_rows, getBoundManagementRowReuseMaxRows(shape))
              : -1;
 }
 
@@ -205,12 +219,7 @@ void setBoundManagementRowReuseCalibration(
 }
 
 BoundManagementRowReuse::BoundManagementRowReuse(CudaContextPtr context)
-    : context_(context), snapshot_(context), retry_candidates_(context), changed_rows_(context),
-      result_(context, result_size) {
-  CUDA_CALL(cudaMallocHost(reinterpret_cast<void **>(&host_result_), result_size * sizeof(int)));
-}
-
-BoundManagementRowReuse::~BoundManagementRowReuse() { cudaFreeHost(host_result_); }
+    : context_(context), snapshot_(context), changed_rows_(context), result_(context, result_size) {}
 
 int BoundManagementRowReuse::getRowLimit(
     const InputOutputManager<float> &iom, bool out_trans, const float *input, const float *output) {
@@ -218,7 +227,7 @@ int BoundManagementRowReuse::getRowLimit(
   const int features = iom.getInSize();
   if (iom.getMBatch() < 128 || features > max_features || iom.getOutSize() < 4096 ||
       iom.getInTrans() || out_trans || io.isPerfect() || io.mv_type != AnalogMVType::OnePass ||
-      io.bound_management != BoundManagementType::Iterative || io.bm_per_vector ||
+      io.bound_management != BoundManagementType::Iterative ||
       io.inp_bound != 1.0f || io.inp_res <= 0.0f || io.inp_sto_round || io.inp_noise != 0.0f ||
       io.ir_drop != 0.0f || io.hasVoltageOffsets() || io.hasNLCalibration() ||
       io.out_noise_std != 0.0f ||
@@ -238,7 +247,7 @@ int BoundManagementRowReuse::getRowLimit(
   if (row_limit < 0) {
     return -1;
   }
-  // Skipping the DAC comparison for an unscaled row requires stable source and cache buffers.
+  // The read must retain its source and raw product buffers across retries.
   const size_t input_size = static_cast<size_t>(shape[0]) * shape[1];
   const size_t output_size = static_cast<size_t>(shape[0]) * shape[2];
   if (overlaps(input, input_size, output, output_size) ||
@@ -275,24 +284,22 @@ void BoundManagementRowReuse::begin(
     swap(snapshot_, snapshot);
   }
   if (changed_rows_.getSize() < static_cast<size_t>(batch)) {
-    CudaArray<int> retry_candidates(context_, batch);
     CudaArray<int> changed_rows(context_, batch);
-    swap(retry_candidates_, retry_candidates);
     swap(changed_rows_, changed_rows);
   }
   const auto stream = context_->getStream();
-  auto *invalid = result_.getData() + invalid_data;
-  CUDA_CALL(cudaMemsetAsync(invalid, 0, sizeof(int), stream));
+  result_.setConst(0);
   const size_t weight_size = static_cast<size_t>(out_size) * features;
   const int blocks = context_->getNStrideBlocks(std::max(weight_size, size), threads);
   checkWeightsAndCaptureInput<<<blocks, threads, 0, stream>>>(
-      weights, weight_size, input, size, snapshot_.getData(), invalid);
+      weights, weight_size, input, size, snapshot_.getData(), result_.getData());
   CUDA_CALL(cudaGetLastError());
 }
 
-bool BoundManagementRowReuse::tryCompute(const float *weights, const float *input, float *output) {
+const int *BoundManagementRowReuse::tryCompute(
+    const float *weights, const float *input, const int *status, float *output) {
   if (disabled_) {
-    return false;
+    return nullptr;
   }
 
   const auto stream = context_->getStream();
@@ -300,56 +307,19 @@ bool BoundManagementRowReuse::tryCompute(const float *weights, const float *inpu
   CUDA_CALL(cudaMemsetAsync(result + changed_count, 0, sizeof(int), stream));
   const int blocks = context_->getNBlocks(batch_, threads / lanes);
   findChangedRows<<<blocks, threads, 0, stream>>>(
-      snapshot_.getData(), input, retry_candidates_.getDataConst(), batch_, features_,
-      changed_rows_.getData(), result);
+      snapshot_.getData(), input, status, batch_, features_, row_limit_, changed_rows_.getData(),
+      result);
   CUDA_CALL(cudaGetLastError());
-  CUDA_CALL(cudaMemcpyAsync(
-      host_result_, result, result_size * sizeof(int), cudaMemcpyDeviceToHost, stream));
-  context_->synchronizeStream();
-
-  disabled_ = host_result_[invalid_data] != 0;
-  const int selected = host_result_[changed_count];
-  const auto elements = static_cast<size_t>(selected) * (static_cast<size_t>(out_size_) + features_);
-  // Stop scanning this read if every row changed or the compact workspace is too large.
-  disabled_ |= selected == batch_ || elements > max_compact_elements;
-  if (disabled_ || selected > row_limit_) {
-    return false;
+  if (row_limit_ > 0) {
+    constexpr int product_threads = 128;
+    const int product_blocks = context_->getNStrideBlocks(
+        static_cast<size_t>(out_size_) * row_limit_, product_threads);
+    recomputeChangedRows<<<product_blocks, product_threads, 0, stream>>>(
+        weights, input, changed_rows_.getDataConst(), output, features_, out_size_, row_limit_,
+        result);
+    CUDA_CALL(cudaGetLastError());
   }
-  if (selected == 0) {
-    return true;
-  }
-
-  const int input_elements = selected * features_;
-  const int output_elements = selected * out_size_;
-  const size_t snapshot_size = static_cast<size_t>(batch_) * features_;
-  const size_t workspace_size = snapshot_size + elements;
-  if (snapshot_.getSize() < workspace_size) {
-    // Keep the bounded compact workspace next to the snapshot so a retry
-    // never needs to acquire and release a shared I/O buffer for the GEMM.
-    CudaArray<float> workspace(context_, workspace_size);
-    CUDA_CALL(cudaMemcpyAsync(
-        workspace.getData(), snapshot_.getDataConst(), snapshot_size * sizeof(float),
-        cudaMemcpyDeviceToDevice, stream));
-    swap(snapshot_, workspace);
-  }
-  auto *compact_input = snapshot_.getData() + snapshot_size;
-  auto *compact_output = compact_input + input_elements;
-  const auto *rows = changed_rows_.getDataConst();
-  gatherRows<<<context_->getNStrideBlocks(input_elements, threads), threads, 0, stream>>>(
-      input, rows, compact_input, features_, input_elements);
-  CUDA_CALL(cudaGetLastError());
-  RPU::math::gemm<float>(
-      context_, false, false, out_size_, selected, features_, 1.0f, weights, out_size_, compact_input,
-      features_, 0.0f, compact_output, out_size_);
-  scatterRows<<<context_->getNStrideBlocks(output_elements, threads), threads, 0, stream>>>(
-      compact_output, rows, output, out_size_, output_elements, result + invalid_data);
-  CUDA_CALL(cudaGetLastError());
-  CUDA_CALL(cudaMemcpyAsync(
-      host_result_ + invalid_data, result + invalid_data, sizeof(int), cudaMemcpyDeviceToHost,
-      stream));
-  context_->synchronizeStream();
-  disabled_ = host_result_[invalid_data] != 0;
-  return !disabled_;
+  return result + full_product_required;
 }
 
 } // namespace detail

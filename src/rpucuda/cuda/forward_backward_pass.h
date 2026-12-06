@@ -194,12 +194,11 @@ public:
     f_iom.initWithInput(X_input, f_io, in_size, m_batch, x_trans, alpha, is_test);
     if constexpr (std::is_same<InputIteratorT, const T *>::value &&
                   std::is_same<OutputIteratorT, T *>::value) {
-      if (f_io.bm_per_vector) {
-        f_iom.setPerVectorOutput(X_input, dev_weights, D_output);
-      }
+      f_iom.setPerVectorOutput(X_input, dev_weights, D_output);
     }
 
     detail::BoundManagementRowReuse *row_reuse = nullptr;
+    int row_limit = -1;
     T *in_buffer = f_iom.getInBuffer();
     bool first_attempt = true;
     bool bound_test_passed = false;
@@ -207,24 +206,24 @@ public:
       // Split positive/negative MVMs temporarily replace the input buffer.
       f_iom.setInBuffer(in_buffer);
       // input management
-      f_iom.applyToInput(X_input, row_reuse ? row_reuse->getRetryCandidates() : nullptr);
+      f_iom.applyToInput(X_input);
       bound_test_passed =
           computeAnalogMV(D_output, d_trans, dev_weights, f_iom, fb_pars_.fwd, false, row_reuse);
       if constexpr (
           std::is_same<T, float>::value && std::is_same<InputIteratorT, const T *>::value &&
           std::is_same<OutputIteratorT, T *>::value) {
         if (first_attempt && !bound_test_passed) {
-          const int row_limit =
-              detail::BoundManagementRowReuse::getRowLimit(f_iom, d_trans, X_input, D_output);
-          // The first full GEMM and output processing have finished. Start
-          // retaining the prepared input only if another attempt is needed.
-          if (row_limit >= 0) {
-            if (!row_reuse_) {
-              row_reuse_ = RPU::make_unique<detail::BoundManagementRowReuse>(f_iom.getContext());
-            }
-            row_reuse_->begin(dev_weights, in_buffer, m_batch, in_size, out_size, row_limit);
-            row_reuse = row_reuse_.get();
+          row_limit = detail::BoundManagementRowReuse::getRowLimit(f_iom, d_trans, X_input, D_output);
+        }
+        // A full GEMM has already populated the cache. Wait for a sparse
+        // pending set before taking the DAC snapshot for the next attempt.
+        if (!bound_test_passed && !row_reuse && row_limit >= 0 &&
+            (row_limit == 0 || f_iom.getPendingBmVectors() <= row_limit)) {
+          if (!row_reuse_) {
+            row_reuse_ = RPU::make_unique<detail::BoundManagementRowReuse>(f_iom.getContext());
           }
+          row_reuse_->begin(dev_weights, in_buffer, m_batch, in_size, out_size, row_limit);
+          row_reuse = row_reuse_.get();
         }
       }
       first_attempt = false;
@@ -267,9 +266,7 @@ public:
     b_iom.initWithInput(D_input, b_io, in_size, m_batch, d_trans, alpha, /*is_test=*/false);
     if constexpr (std::is_same<InputIteratorT, const T *>::value &&
                   std::is_same<OutputIteratorT, T *>::value) {
-      if (b_io.bm_per_vector) {
-        b_iom.setPerVectorOutput(D_input, dev_weights, X_output);
-      }
+      b_iom.setPerVectorOutput(D_input, dev_weights, X_output);
     }
     if (b_io.isPerfect() || b_io.bound_management == BoundManagementType::None) {
       // Preserve the single-pass kernels and direct output path when BM is disabled.
@@ -313,8 +310,7 @@ protected:
       InputOutputManager<T> &iom,
       const MVParameterCuda<T> &mv_pars,
       const bool out_trans,
-      const bool transposed,
-      detail::BoundManagementRowReuse *row_reuse = nullptr);
+      const bool transposed);
 
   template <typename OutputIteratorT>
   bool computeAnalogMV(

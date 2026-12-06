@@ -4,28 +4,19 @@
 
 """Shared CUDA forward/backward BM: frozen results and independent retry budgets."""
 
-from copy import deepcopy
-
 import pytest
 import torch
 from torch.testing import assert_close
 
 from aihwkit.nn import AnalogConv2d
-from aihwkit.simulator import rpu_base
 from aihwkit.simulator.configs import SingleRPUConfig
 from aihwkit.simulator.configs.devices import ConstantStepDevice
-from aihwkit.simulator.parameters import AnalogMVType, IOParameters
+from aihwkit.simulator.parameters import AnalogMVType
 
 from .helpers.testcases import SKIP_CUDA_TESTS
 from .test_bound_management import BM, NM, _io, _managed_tile, _run
 
 pytestmark = pytest.mark.skipif(SKIP_CUDA_TESTS, reason="CUDA unavailable")
-
-
-def _enable(io):
-    # Allow exactly this regression code to exercise the unchanged baseline.
-    if hasattr(io, "bm_per_vector"):
-        io.bm_per_vector = True
 
 
 def _stats(tile, direction="backward"):
@@ -38,11 +29,6 @@ def _stats(tile, direction="backward"):
         for key, value in state.items()
         if key.startswith(prefix + "bm_")
     }
-
-
-def test_per_vector_is_the_python_and_native_default():
-    assert IOParameters().bm_per_vector is True
-    assert rpu_base.devices.AnalogTileInputOutputParameter().bm_per_vector is True
 
 
 @pytest.mark.parametrize("trans", [False, True])
@@ -83,7 +69,6 @@ def test_mixed_difficulty_and_batch_reuse(trans, nm, mv_type, direction):
 def test_limit_status_and_strict_comparison(limit, status, gain, batch, direction):
     """Limit termination publishes the final clipped attempt, separately from success."""
     io = _io()
-    _enable(io)
     if limit == "factor":
         io.max_bm_factor = 2
     else:
@@ -103,7 +88,6 @@ def test_limit_status_and_strict_comparison(limit, status, gain, batch, directio
 @pytest.mark.parametrize("direction", ["forward", "backward"])
 def test_worst_case_switches_nm_for_only_active_rows(nm, direction):
     io = _io(BM.ITERATIVE_WORST_CASE)
-    _enable(io)
     io.noise_management = nm
     io.max_bm_factor = 1
     matrix = torch.full((8, 2), 0.5)
@@ -123,26 +107,12 @@ def test_indexed_scatter_publishes_once(indexed):
         forward=_io(BM.NONE),
         backward=_io(),
     )
-    _enable(config.backward)
     layer = AnalogConv2d(1, 8, 2, bias=False, rpu_config=config, use_indexed=indexed).cuda()
     layer.set_weights(torch.full((8, 1, 2, 2), 0.75))
     inputs = torch.zeros(2, 1, 3, 3, device="cuda", requires_grad=True)
     layer(inputs).sum().backward()
     expected = torch.tensor([[6.0, 12.0, 6.0], [12.0, 24.0, 12.0], [6.0, 12.0, 6.0]])
     assert_close(inputs.grad.cpu(), expected.expand(2, 1, 3, 3), atol=1e-6, rtol=0)
-
-
-@pytest.mark.parametrize("direction", ["forward", "backward"])
-def test_disabled_strategy_matches_legacy(direction):
-    matrix = torch.full((8, 2), 0.75)
-    inputs = torch.ones(4, 8)
-    io = _io()
-    io.bm_per_vector = False
-    legacy = _managed_tile(matrix, io, direction, "cuda")
-    selected = _managed_tile(matrix, deepcopy(io), direction, "cuda")
-    assert_close(
-        _run(legacy, inputs, direction), _run(selected, inputs, direction), atol=0, rtol=0
-    )
 
 
 @pytest.mark.parametrize("direction", ["forward", "backward"])
@@ -153,7 +123,6 @@ def test_noise_does_not_create_late_first_hit_gain_tail(direction):
     outputs separates the legacy global-round tail from independent retries.
     """
     io = _io()
-    _enable(io)
     io.out_noise = 0.3
     io.noise_management = NM.ABS_MAX
     matrix = torch.tensor([[0.9]])
@@ -169,7 +138,6 @@ def test_noise_does_not_create_late_first_hit_gain_tail(direction):
 @pytest.mark.parametrize("direction", ["forward", "backward"])
 def test_metadata_1000_still_allows_1024(batch, direction):
     io = _io()
-    _enable(io)
     io.out_bound = 0.0005
     tile = _managed_tile(torch.tensor([[0.75]]), io, direction, "cuda")
     actual = _run(tile, torch.ones(batch, 1), direction)
@@ -185,7 +153,6 @@ def test_metadata_1000_still_allows_1024(batch, direction):
 def test_dense_transposes(trans, direction):
     matrix = torch.full((8, 3), 0.5)
     io = _io()
-    _enable(io)
     tile = _managed_tile(matrix, io, direction, "cuda", trans)
     inputs = torch.stack([torch.tensor([1.0, -1.0] * 4), torch.ones(8)])
     assert_close(_run(tile, inputs, direction, trans), inputs @ matrix, atol=1e-6, rtol=0)
@@ -207,12 +174,12 @@ def test_deterministic_finite_ecram_write_parity():
         gamma_up_dtod=0,
         gamma_down_dtod=0,
     )
-    config = SingleRPUConfig(device=device, forward=_io(), backward=_io())
-    config.update.pulse_type = PulseType.DETERMINISTIC_IMPLICIT
     tiles = []
-    for enabled in [False, True]:
-        config.forward.bm_per_vector = config.backward.bm_per_vector = enabled
-        tile = AnalogTile(4, 2, deepcopy(config)).cuda()
+    for bm, out_bound in [(BM.NONE, 4.0), (BM.ITERATIVE, 1.0)]:
+        config = SingleRPUConfig(device=device, forward=_io(bm), backward=_io(bm))
+        config.forward.out_bound = config.backward.out_bound = out_bound
+        config.update.pulse_type = PulseType.DETERMINISTIC_IMPLICIT
+        tile = AnalogTile(4, 2, config).cuda()
         tile.set_weights(torch.full((4, 2), 0.75))
         tile.set_learning_rate(0.1)
         tiles.append(tile)
@@ -235,7 +202,6 @@ def test_deterministic_finite_ecram_write_parity():
 def test_forward_backward_share_retry_state(nm, trans, bm):
     """Matching IO settings yield identical accepted outputs and complete retry state."""
     io = _io(bm)
-    _enable(io)
     io.noise_management = nm
     io.inp_res = 1 / 64
     io.out_res = 1 / 1024
@@ -254,13 +220,10 @@ def test_forward_backward_share_retry_state(nm, trans, bm):
 def test_unsupported_adc_split_uses_the_existing_policy(direction):
     io = _io()
     io.mv_type = AnalogMVType.POS_NEG_SEPARATE_DIGITAL_SUM
-    explicit_legacy = deepcopy(io)
-    explicit_legacy.bm_per_vector = False
     matrix = torch.full((8, 2), 0.5)
     selected = _managed_tile(matrix, io, direction, "cuda")
-    legacy = _managed_tile(matrix, explicit_legacy, direction, "cuda")
     inputs = torch.ones(3, 8)
-    assert_close(_run(selected, inputs, direction), _run(legacy, inputs, direction), atol=0, rtol=0)
+    assert_close(_run(selected, inputs, direction), inputs @ matrix, atol=0, rtol=0)
     prefix = "f_iom" if direction == "forward" else "b_iom"
     assert f"rpucuda.{prefix}.bm_gain" not in selected.tile.dump_extra()
 
@@ -276,14 +239,20 @@ def test_direction_policies_are_selected_independently(forward_enabled, backward
         backward=_io(),
     )
     conf.forward.out_bound = conf.backward.out_bound = 0.4
-    conf.forward.bm_per_vector = forward_enabled
-    conf.backward.bm_per_vector = backward_enabled
+    conf.forward.bound_management = BM.ITERATIVE if forward_enabled else BM.NONE
+    conf.backward.bound_management = BM.ITERATIVE if backward_enabled else BM.NONE
     tile = AnalogTile(1, 1, conf)
     tile.set_weights(torch.tensor([[0.75]]))
     tile = tile.cuda()
     values = torch.ones(4, 1, device="cuda")
-    assert_close(tile.joint_forward(values), torch.full_like(values, 0.75), atol=0, rtol=0)
-    assert_close(tile.backward(values), torch.full_like(values, 0.75), atol=0, rtol=0)
+    assert_close(
+        tile.joint_forward(values), torch.full_like(values, 0.75 if forward_enabled else 0.4),
+        atol=0, rtol=0,
+    )
+    assert_close(
+        tile.backward(values), torch.full_like(values, 0.75 if backward_enabled else 0.4),
+        atol=0, rtol=0,
+    )
     state = tile.tile.dump_extra()
     assert ("rpucuda.f_iom.bm_gain" in state) == forward_enabled
     assert ("rpucuda.b_iom.bm_gain" in state) == backward_enabled
@@ -297,8 +266,6 @@ def test_indexed_forward_and_backward_use_shared_bm(indexed):
         backward=_io(),
     )
     conf.forward.noise_management = NM.ABS_MAX
-    _enable(conf.forward)
-    _enable(conf.backward)
     layer = AnalogConv2d(1, 8, 2, bias=False, rpu_config=conf, use_indexed=indexed).cuda()
     weights = torch.full((8, 1, 2, 2), 0.75)
     layer.set_weights(weights)

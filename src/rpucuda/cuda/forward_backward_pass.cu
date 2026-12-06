@@ -875,22 +875,13 @@ void ForwardBackwardPassIOManagedCuda<T>::computeAnalogMVSinglePass(
     InputOutputManager<T> &iom,
     const MVParameterCuda<T> &mv_pars,
     const bool out_trans,
-    const bool transposed,
-    detail::BoundManagementRowReuse *row_reuse) {
+    const bool transposed) {
 
   // input is prepared. Now do FP MV
-  bool reused = false;
-  if constexpr (std::is_same<T, float>::value) {
-    if (row_reuse) {
-      reused = row_reuse->tryCompute(dev_weights, iom.getInBuffer(), iom.getOutBuffer());
-    }
-  }
-  if (!reused) {
-    this->gemm(
-        iom.getContext(), dev_weights, iom.getInBuffer(), iom.getInSize(), iom.getInTrans(),
-        iom.getOutBuffer(), iom.getOutSize(), out_trans, iom.getMBatch(), (T)1.0, (T)0.0,
-        transposed);
-  }
+  this->gemm(
+      iom.getContext(), dev_weights, iom.getInBuffer(), iom.getInSize(), iom.getInTrans(),
+      iom.getOutBuffer(), iom.getOutSize(), out_trans, iom.getMBatch(), (T)1.0, (T)0.0,
+      transposed);
 
   // Add the non-idealities on the output
   auto io = iom.getIO();
@@ -1013,7 +1004,22 @@ bool ForwardBackwardPassIOManagedCuda<T>::computeAnalogMV(
   }
   case AnalogMVType::OnePass: {
     // this is the standard one pass MV
-    computeAnalogMVSinglePass(dev_weights, iom, mv_pars, out_trans, transposed, row_reuse);
+    if constexpr (std::is_same<T, float>::value) {
+      if (row_reuse) {
+        const int *full_product_required = row_reuse->tryCompute(
+            dev_weights, iom.getInBuffer(), iom.dev_bm_status_->getDataConst(), iom.getOutBuffer());
+        if (full_product_required) {
+          // Eligible reads have no raw-product effects or output calibration.
+          // If a sparse product was rejected, ADC left this attempt's state intact.
+          const bool done = iom.applyToOutput(out_values, out_trans, true, full_product_required);
+          if (!iom.needsFullProduct()) {
+            return done;
+          }
+          row_reuse->disable();
+        }
+      }
+    }
+    computeAnalogMVSinglePass(dev_weights, iom, mv_pars, out_trans, transposed);
     return finalizeOutput(out_values, iom, mv_pars, out_trans, transposed);
   }
 

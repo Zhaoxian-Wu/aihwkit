@@ -17,7 +17,6 @@ namespace detail {
 class BoundManagementRowReuse {
 public:
   explicit BoundManagementRowReuse(CudaContextPtr context);
-  ~BoundManagementRowReuse();
 
   BoundManagementRowReuse(const BoundManagementRowReuse &) = delete;
   BoundManagementRowReuse &operator=(const BoundManagementRowReuse &) = delete;
@@ -28,19 +27,16 @@ public:
   void begin(
       const float *weights, const float *input, int batch, int features, int out_size, int row_limit);
 
-  int *getRetryCandidates() { return disabled_ ? nullptr : retry_candidates_.getData(); }
-
-  // Returns false when the caller must compute a full GEMM. The raw output
-  // stays in the I/O manager's buffer for the duration of the forward read.
-  bool tryCompute(const float *weights, const float *input, float *output);
+  // Queue an update of the raw output. The device result requests a full GEMM
+  // when the sparse product cannot be used. A null result bypasses row reuse.
+  const int *tryCompute(const float *weights, const float *input, const int *status, float *output);
+  void disable() { disabled_ = true; }
 
 private:
   CudaContextPtr context_;
   CudaArray<float> snapshot_;
-  CudaArray<int> retry_candidates_;
   CudaArray<int> changed_rows_;
   CudaArray<int> result_;
-  int *host_result_ = nullptr;
   int batch_ = 0;
   int features_ = 0;
   int out_size_ = 0;

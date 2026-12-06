@@ -41,9 +41,8 @@ public:
       T *output_scratch = nullptr,
       const T *shared_abs_max = nullptr);
 
-  // The optional mask receives the rows whose scale is updated for a shared BM retry.
   template <typename InputIteratorT>
-  void applyToInput(InputIteratorT dev_input, int *retry_candidates = nullptr);
+  void applyToInput(InputIteratorT dev_input);
 
   PerVectorReadPreparation<T> prepareBatchedPerVectorInput(const T *dev_input);
   void applyBatchedPerVectorInput(
@@ -54,12 +53,14 @@ public:
 
   template <typename OutputIteratorT>
   bool applyToOutput(
-      OutputIteratorT dev_output, const bool trans = false, const bool with_out_noise = true);
+      OutputIteratorT dev_output, const bool trans = false, const bool with_out_noise = true,
+      const int *full_product_required = nullptr);
 
   // The caller clears pending on the same stream before the batched round.
   void applyPerVectorOutput(
       bool trans, bool with_out_noise, int *pending, T *output,
-      PerVectorReadFinish<T> *deferred = nullptr, PerVectorReadAdc<T> *deferred_adc = nullptr);
+      PerVectorReadFinish<T> *deferred = nullptr, PerVectorReadAdc<T> *deferred_adc = nullptr,
+      const int *full_product_required = nullptr);
 
   // only valid after init
   inline T *getInBuffer() const { return temp_input_applied_; };
@@ -126,6 +127,8 @@ private:
 
   // Bind a dense destination that remains valid throughout this read's retries.
   void setPerVectorOutput(const T *input, const T *weights, T *output);
+  bool needsFullProduct() const { return *h_exceeded_ < 0; }
+  int getPendingBmVectors() const { return *h_exceeded_; }
 
   void applyOutputWeightNoise(const bool out_trans);
   void applyOutputNonIdealities(const T *dev_weights, const bool out_trans);
@@ -144,12 +147,12 @@ private:
   void applyPerVectorDac(InputIteratorT dev_input, bool skip_dac);
 
   template <typename InputIteratorT>
-  void applyToInputWithBoundManagement(
-      InputIteratorT dev_input, bool prepare_only, int *retry_candidates = nullptr);
+  void applyToInputWithBoundManagement(InputIteratorT dev_input, bool prepare_only);
 
   template <typename OutputIteratorT>
   bool applyToOutputWithBoundManagement(
-      OutputIteratorT dev_output, const bool trans, const bool with_out_noise = true);
+      OutputIteratorT dev_output, const bool trans, const bool with_out_noise,
+      const int *full_product_required);
 
   CudaContextPtr context_ = nullptr;
   int in_size_ = 0;

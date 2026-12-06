@@ -96,7 +96,6 @@ template <typename T> struct IOMetaParameter {
   T nm_decay = (T)1e-3; // minibatches for AverageAbsMax
 
   BoundManagementType bound_management = BoundManagementType::None;
-  bool bm_per_vector = true; // independent retries for supported CUDA MVMs
   bool bm_test_negative_bound = true;
   int max_bm_factor = 1000; // absolute max of BM
   T max_bm_res =
@@ -114,6 +113,12 @@ template <typename T> struct IOMetaParameter {
     return v_offset_std > (T)0 || r_series > (T)0 || v_offset_vec.size() > (size_t)0;
   };
   inline bool isPerfect() const { return mv_type == AnalogMVType::Ideal || is_perfect; }
+  bool usesPerVectorBoundManagement() const {
+    return !isPerfect() &&
+           (bound_management == BoundManagementType::Iterative ||
+            bound_management == BoundManagementType::IterativeWorstCase) &&
+           (mv_type == AnalogMVType::OnePass || mv_type == AnalogMVType::PosNegSeparate);
+  }
   inline bool hasOutNonlinearity() const {
     return (out_nonlinearity > (T)0 || out_nonlinearity_vec.size() > (size_t)0) && (!isPerfect());
   };
