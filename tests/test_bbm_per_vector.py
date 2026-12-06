@@ -65,8 +65,9 @@ def test_mixed_difficulty_and_batch_reuse(trans, nm, mv_type, direction):
     "limit,status,gain", [("factor", 2, 4), ("resolution", 3, 4), ("zero_resolution", 3, 1)]
 )
 @pytest.mark.parametrize("batch", [1, 4])
+@pytest.mark.parametrize("outputs", [2, 32, 33])
 @pytest.mark.parametrize("direction", ["forward", "backward"])
-def test_limit_status_and_strict_comparison(limit, status, gain, batch, direction):
+def test_limit_status_and_strict_comparison(limit, status, gain, batch, outputs, direction):
     """Limit termination publishes the final clipped attempt, separately from success."""
     io = _io()
     if limit == "factor":
@@ -74,13 +75,17 @@ def test_limit_status_and_strict_comparison(limit, status, gain, batch, directio
     else:
         io.inp_res = 1 / 32
         io.max_bm_res = 0 if limit == "zero_resolution" else 1 / 8
-    tile = _managed_tile(torch.full((16, 2), 0.75), io, direction, "cuda")
+    matrix = torch.full((16, outputs), 0.75)
+    matrix[:, 1::2].neg_()
+    tile = _managed_tile(matrix, io, direction, "cuda")
     actual = _run(tile, torch.ones(batch, 16), direction)
-    assert_close(actual, torch.full((batch, 2), float(gain)), atol=0, rtol=0)
+    expected = torch.full((batch, outputs), float(gain))
+    expected[:, 1::2].neg_()
+    assert_close(actual, expected, atol=0, rtol=0)
     stats = _stats(tile, direction)
     assert stats["bm_status"] == [status] * batch
     assert stats["bm_gain"] == [gain] * batch
-    assert stats["bm_final_clipped_coordinates"] == [2] * batch
+    assert stats["bm_final_clipped_coordinates"] == [outputs] * batch
     assert stats["bm_failures"] == stats["bm_completion_round"]
 
 

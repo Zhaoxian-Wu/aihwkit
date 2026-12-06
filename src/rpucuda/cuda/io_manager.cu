@@ -788,6 +788,12 @@ __device__ void outputBoundManagementBatch(
   }
 
   int exceeded = 0;
+  // A warp of adjacent outputs belongs to one vector when the row and the
+  // grid stride are warp-aligned. Then both the loop bound and the completed
+  // row check are uniform within the warp.
+  const bool combine_crossings = completed && !trans && !stoch_if &&
+      size % warpSize == 0 && total_threads % warpSize == 0 &&
+      (tid - threadIdx.x) % warpSize == 0 && blockDim.x % warpSize == 0;
 
   STRIDE_LOOP(
       total_size, value * osc,
@@ -800,7 +806,16 @@ __device__ void outputBoundManagementBatch(
       value = readAdcValue(
           value, scale_values[sidx], std, bound_lower, bound_upper, res, asymmetry,
           sr, test_neg, local_state, crossings);
-      if (crossings) {
+      if (combine_crossings) {
+        const unsigned clipped = __ballot_sync(0xffffffffu, crossings != 0);
+        if (clipped && threadIdx.x % warpSize == 0) {
+          atomicAdd(&exceeded_values_out[sidx], __popc(clipped));
+        }
+        if (crossings > 1) {
+          atomicAdd(&exceeded_values_out[sidx], crossings - 1);
+        }
+        exceeded += crossings;
+      } else if (crossings) {
         if (completed) {
           atomicAdd(&exceeded_values_out[sidx], crossings);
         } else {
