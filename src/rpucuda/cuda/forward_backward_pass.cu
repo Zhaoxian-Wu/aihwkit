@@ -5,6 +5,8 @@
  */
 
 #include "io_manager.h"
+#include "read_adc_value.cuh"
+#include "tile_read_product.h"
 
 #include <chrono>
 #include <cmath>
@@ -20,6 +22,187 @@
 
 namespace RPU {
 namespace {
+constexpr int width = 128;
+constexpr int side = 64;
+constexpr int depth = 8;
+constexpr int stochastic_depth = 16;
+constexpr int threads = 256;
+
+// W is column major (d_size, x_size). d and dx are vector-major.
+template <int Side, int Depth, bool Backward, bool Split>
+__device__ __forceinline__ void accumulateTileProduct(
+    const TileReadProduct &tile, int sample_start, int limit, int output_start,
+    int local_row, int local_col, float (&inputs)[2][Side][Depth],
+    float (&weights)[2][Depth][Side], float (&values)[Side / 16][Side / 16]) {
+  // A caller may start a new product in slot zero while other warps are
+  // finishing the preceding product in slot one.
+  static_assert(width % (2 * Depth) == 0);
+  constexpr int warp_rows = 32 / Depth;
+  float first_half[Side / 16][Side / 16];
+  for (int first_k = 0; first_k < width; first_k += Depth) {
+    const int slot = (first_k / Depth) % 2;
+    auto &d = inputs[slot];
+    auto &w = weights[slot];
+    if constexpr (Split) {
+      if (first_k == width / 2) {
+#pragma unroll
+        for (int r = 0; r < Side / 16; ++r) {
+#pragma unroll
+          for (int c = 0; c < Side / 16; ++c) {
+            first_half[r][c] = values[r][c];
+            values[r][c] = 0.0f;
+          }
+        }
+      }
+    }
+    for (int linear = threadIdx.x; linear < Side * Depth; linear += threads) {
+      const int feature = linear / Depth;
+      const int k = linear % Depth;
+      const int sample = sample_start + feature;
+      d[feature][k] = sample < limit ? tile.input[sample * width + first_k + k] : 0.0f;
+      if constexpr (Backward) {
+        const int row = first_k + k;
+        const int col = output_start + feature;
+        // These stores transpose the global load. Assign the word for
+        // each (k, column) in a warp to a different shared memory bank.
+        w[k][feature ^ (k * warp_rows)] = tile.weights[col * width + row];
+      } else {
+        const int k_row = linear / Side;
+        const int column = linear % Side;
+        w[k_row][column] = tile.weights[(first_k + k_row) * width + output_start + column];
+      }
+    }
+    // All warps finish the preceding slot before any warp can reuse it.
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < Depth; ++k) {
+#pragma unroll
+      for (int r = 0; r < Side / 16; ++r) {
+#pragma unroll
+        for (int c = 0; c < Side / 16; ++c) {
+          const int col = local_col + 16 * c;
+          const int weight_col = Backward ? col ^ (k * warp_rows) : col;
+          values[r][c] = __fmaf_rn(d[local_row + 16 * r][k], w[k][weight_col], values[r][c]);
+        }
+      }
+    }
+  }
+
+  if constexpr (Split) {
+#pragma unroll
+    for (int r = 0; r < Side / 16; ++r) {
+#pragma unroll
+      for (int c = 0; c < Side / 16; ++c) {
+        values[r][c] = __fadd_rn(first_half[r][c], values[r][c]);
+      }
+    }
+  }
+}
+
+template <bool Backward, bool Split>
+__global__ void kernelGroupedTileProduct128(TileReadProductGroup group, int vectors) {
+  const auto &tile = group.tiles[blockIdx.z];
+  const int sample_start = blockIdx.x * side;
+  const int output_start = blockIdx.y * side;
+  const int local_row = threadIdx.x / 16;
+  const int local_col = threadIdx.x % 16;
+  __shared__ float d[2][side][depth];
+  __shared__ float w[2][depth][side];
+  float values[4][4] = {};
+  accumulateTileProduct<side, depth, Backward, Split>(
+      tile, sample_start, vectors, output_start, local_row, local_col, d, w, values);
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    const int sample = sample_start + local_row + r * 16;
+    if (sample < vectors) {
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        tile.output[sample * width + output_start + local_col + c * 16] = values[r][c];
+      }
+    }
+  }
+}
+
+template <bool Backward, bool Split, bool Stochastic>
+__global__ void kernelFusedTileProductAdc128(
+    TileReadProductGroup group, PerVectorReadAdcGroup<float> adcs, int vectors, int period,
+    bool retry) {
+  // Each CTA owns a disjoint set of virtual ADC threads. Their strided
+  // positions are processed in order, with the original states in registers.
+  constexpr int tile_side = Stochastic ? 32 : side;
+  constexpr int stage_depth = Stochastic ? stochastic_depth : depth;
+  constexpr int per_thread = tile_side / 16;
+  const auto &tile = group.tiles[blockIdx.z];
+  const auto &adc = adcs.tiles[blockIdx.z];
+  const bool use_rng = Stochastic && (adc.stochastic_rounding || adc.noise > 0.0f);
+  const int row_start = blockIdx.x * tile_side;
+  const int output_start = blockIdx.y * tile_side;
+  const int local_row = threadIdx.x / 16;
+  const int local_col = threadIdx.x % 16;
+  const int row_stop = min(period, row_start + tile_side);
+  __shared__ float d[2][tile_side][stage_depth];
+  __shared__ float w[2][stage_depth][tile_side];
+  curandState states[per_thread][per_thread];
+  if (use_rng) {
+#pragma unroll
+    for (int r = 0; r < per_thread; ++r) {
+      const int row = row_start + local_row + 16 * r;
+      if (row < row_stop) {
+#pragma unroll
+        for (int c = 0; c < per_thread; ++c) {
+          const int col = output_start + local_col + 16 * c;
+          states[r][c] = adc.rng[row * width + col];
+        }
+      }
+    }
+  }
+  for (int offset = 0; row_start + offset < vectors; offset += period) {
+    const int limit = min(vectors, row_stop + offset);
+    if (retry) {
+      const int row = row_start + offset + threadIdx.x;
+      const bool active = threadIdx.x < tile_side && row < limit && adc.completed[row] == 0;
+      if (!__syncthreads_or(active)) {
+        continue;
+      }
+    }
+    float values[per_thread][per_thread] = {};
+    accumulateTileProduct<tile_side, stage_depth, Backward, Split>(
+        tile, row_start + offset, limit, output_start, local_row, local_col, d, w, values);
+#pragma unroll
+    for (int r = 0; r < per_thread; ++r) {
+      const int sample = row_start + offset + local_row + 16 * r;
+      if (sample < limit && adc.completed[sample] == 0) {
+#pragma unroll
+        for (int c = 0; c < per_thread; ++c) {
+          int crossings;
+          const int col = output_start + local_col + 16 * c;
+          const float value = readAdcValue(
+              values[r][c], adc.scale[sample], Stochastic ? adc.noise : 0.0f, adc.lower,
+              adc.upper, adc.resolution, adc.asymmetry, Stochastic && adc.stochastic_rounding,
+              adc.test_negative_bound, states[r][c], crossings);
+          adc.output[sample * width + col] = value * adc.out_scale;
+          if (crossings) {
+            atomicAdd(adc.clipped + sample, crossings);
+          }
+        }
+      }
+    }
+  }
+  if (use_rng) {
+#pragma unroll
+    for (int r = 0; r < per_thread; ++r) {
+      const int row = row_start + local_row + 16 * r;
+      if (row < row_stop) {
+#pragma unroll
+        for (int c = 0; c < per_thread; ++c) {
+          const int col = output_start + local_col + 16 * c;
+          adc.rng[row * width + col] = states[r][c];
+        }
+      }
+    }
+  }
+}
+
 /*********************************************************************************/
 /* output add wnoise single batch*/
 template <typename T>
@@ -740,6 +923,69 @@ void ForwardBackwardPassIOManagedCuda<T>::computeAnalogMVSinglePass(
     RPU_FATAL("Output noise type  not implemented.");
   }
 };
+
+void computeGroupedTileProducts(
+    const TileReadProductGroup &group, int count, int batch, bool backward, cudaStream_t stream) {
+  const dim3 grid(1 + (batch - 1) / side, width / side, count);
+  if (backward) {
+    kernelGroupedTileProduct128<true, false><<<grid, threads, 0, stream>>>(group, batch);
+  } else if (batch == 8192) {
+    kernelGroupedTileProduct128<false, true><<<grid, threads, 0, stream>>>(group, batch);
+  } else {
+    kernelGroupedTileProduct128<false, false><<<grid, threads, 0, stream>>>(group, batch);
+  }
+  CUDA_CALL(cudaGetLastError());
+}
+
+template <bool Stochastic>
+void launchFusedTileProducts(
+    const TileReadProductGroup &group, const PerVectorReadAdcGroup<float> &adc,
+    int count, int batch, bool backward, cudaStream_t stream, bool retry) {
+  constexpr int tile_side = Stochastic ? 32 : side;
+  const int period = Stochastic ? std::min(batch, adc.tiles[0].blocks * adc.tiles[0].threads / width)
+                               : batch;
+  const dim3 grid(1 + (period - 1) / tile_side, width / tile_side, count);
+  if (backward) {
+    kernelFusedTileProductAdc128<true, false, Stochastic><<<grid, threads, 0, stream>>>(
+        group, adc, batch, period, retry);
+  } else if (batch == 8192) {
+    kernelFusedTileProductAdc128<false, true, Stochastic><<<grid, threads, 0, stream>>>(
+        group, adc, batch, period, retry);
+  } else {
+    kernelFusedTileProductAdc128<false, false, Stochastic><<<grid, threads, 0, stream>>>(
+        group, adc, batch, period, retry);
+  }
+  CUDA_CALL(cudaGetLastError());
+}
+
+void computeFusedTileProducts(
+    const TileReadProductGroup &group, const PerVectorReadAdcGroup<float> &adc,
+    int count, int batch, bool backward, cudaStream_t stream, bool retry) {
+  auto needs_rng = [](const auto &tile) { return tile.stochastic_rounding || tile.noise > 0.0f; };
+  if (std::any_of(adc.tiles, adc.tiles + count, needs_rng)) {
+    launchFusedTileProducts<true>(group, adc, count, batch, backward, stream, retry);
+  } else {
+    launchFusedTileProducts<false>(group, adc, count, batch, backward, stream, retry);
+  }
+}
+
+template <typename T>
+void ForwardBackwardPassIOManagedCuda<T>::computePerVectorReadAttempt(
+    T *weights, T *output, InputOutputManager<T> &iom, bool backward, int *pending,
+    PerVectorReadFinish<T> *deferred, PerVectorReadAdc<T> *deferred_adc) {
+  const auto &params = backward ? fb_pars_.bwd : fb_pars_.fwd;
+  computeAnalogMVSinglePass(weights, iom, params, false, backward);
+  completePerVectorReadAttempt(output, iom, backward, pending, deferred, deferred_adc);
+}
+
+template <typename T>
+void ForwardBackwardPassIOManagedCuda<T>::completePerVectorReadAttempt(
+    T *output, InputOutputManager<T> &iom, bool backward, int *pending,
+    PerVectorReadFinish<T> *deferred, PerVectorReadAdc<T> *deferred_adc) {
+  const auto &params = backward ? fb_pars_.bwd : fb_pars_.fwd;
+  const bool with_out_noise = applyOutputCalibration(iom, params, false, backward);
+  iom.applyPerVectorOutput(false, with_out_noise, pending, output, deferred, deferred_adc);
+}
 
 template <typename T>
 template <typename OutputIteratorT>

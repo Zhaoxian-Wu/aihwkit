@@ -5,9 +5,14 @@
  */
 
 #include "io_manager.h"
+#include "read_adc_value.cuh"
+#include "checkpoint_bm_diagnostics.h"
+#include "tile_read_input.h"
+#include "tile_read_reduction.h"
 
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -17,6 +22,7 @@
 #include "cuda_util.h"
 #include "forward_backward_pass.h"
 #include "io_iterator.h"
+#include "rpu_cub.h"
 
 #define STOCH_DEFINITIONS(STOCHIF, SIZE)                                                           \
   const size_t total_threads = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);    \
@@ -92,6 +98,8 @@
   }
 
 namespace RPU {
+
+thread_local bool checkpoint_bm_diagnostics = true;
 
 /*********************************************************************************/
 /*Input Management: shortcut for no SR (no noise needed)*/
@@ -332,57 +340,96 @@ __global__ void kernelUpdateScaleValuesAndInitialize(
 // Per-vector retry state is updated only after a complete ADC attempt. Limits are
 // intentionally strict >, matching legacy: metadata 1000 permits gain 1024.
 template <typename T>
-__global__ void kernelFinishPerVectorAttempt(
-    const int batch, const int round, const int *clipped, int *status, int *failures,
-    int *completion_round, const T *gain, const T max_factor, const T res_limit,
-    int *any_active) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= batch || status[i] != 0) {
+__device__ void finishPerVectorAttempt(const PerVectorReadFinish<T> &tile, int64_t i) {
+  if (i >= tile.batch || tile.status[i] != 0) {
     return;
   }
-  if (clipped[i] == 0) {
-    status[i] = 1;
+  if (tile.clipped[i] == 0) {
+    tile.status[i] = 1;
   } else {
-    failures[i]++;
-    if (gain[i] > max_factor) {
-      status[i] = 2;
-    } else if (res_limit >= (T)0.0 && gain[i] > res_limit) {
-      status[i] = 3;
+    tile.failures[i]++;
+    if (tile.gain[i] > tile.max_factor) {
+      tile.status[i] = 2;
+    } else if (tile.resolution_limit >= (T)0.0 && tile.gain[i] > tile.resolution_limit) {
+      tile.status[i] = 3;
     } else {
-      atomicExch(any_active, 1);
+      atomicExch(tile.pending, 1);
     }
   }
-  if (status[i] != 0) {
-    completion_round[i] = round;
+  if (tile.status[i] != 0) {
+    tile.completion_round[i] = tile.round;
   }
 }
 
+template <typename T> __global__ void kernelFinishPerVectorAttempt(PerVectorReadFinish<T> tile) {
+  const auto i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  finishPerVectorAttempt(tile, i);
+}
+
 template <typename T>
-__global__ void kernelPreparePerVectorAttempt(
-    const int batch, const bool first, const bool worst_case, const bool scalar_nm, const T *nm,
-    T *scale, T *gain, const int *status, int *clipped) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= batch || status[i] != 0) {
+__global__ void kernelFinishPerVectorReadGroup(PerVectorReadFinishGroup<T> group) {
+  const auto i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  finishPerVectorAttempt(group.tiles[blockIdx.y], i);
+}
+
+template <typename T>
+void finishPerVectorReadGroup(
+    const PerVectorReadFinishGroup<T> &group, int count, int max_batch, cudaStream_t stream) {
+  constexpr int threads = 128;
+  const dim3 grid(1 + (max_batch - 1) / threads, count);
+  kernelFinishPerVectorReadGroup<<<grid, threads, 0, stream>>>(group);
+  CUDA_CALL(cudaGetLastError());
+}
+
+template <typename T>
+__device__ void preparePerVectorAttempt(const PerVectorReadPreparation<T> &tile, int64_t i) {
+  if (i >= tile.batch) {
     return;
   }
-  if (first) {
-    gain[i] = (T)1.0;
-    scale[i] = nm ? nm[scalar_nm ? 0 : i] : (T)1.0;
-  } else if (worst_case) {
+  if (tile.first_round) {
+    tile.status[i] = 0;
+    tile.failures[i] = 0;
+    tile.completion_round[i] = 0;
+    tile.gain[i] = (T)1.0;
+    tile.scale[i] = tile.nm ? tile.nm[tile.scalar_nm ? 0 : i] : (T)1.0;
+  } else if (tile.status[i] != 0) {
+    return;
+  } else if (tile.worst_case) {
     // IterativeWorstCase changes NM on the first retry, as in legacy.
-    gain[i] = (T)1.0;
-    scale[i] = nm[i];
+    tile.gain[i] = (T)1.0;
+    tile.scale[i] = tile.nm[i];
   } else {
-    gain[i] *= (T)2.0;
-    scale[i] *= (T)2.0;
+    tile.gain[i] *= (T)2.0;
+    tile.scale[i] *= (T)2.0;
   }
-  clipped[i] = 0;
+  tile.clipped[i] = 0;
+}
+
+template <typename T>
+__global__ void kernelPreparePerVectorAttempt(PerVectorReadPreparation<T> tile) {
+  const auto i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  preparePerVectorAttempt(tile, i);
+}
+
+template <typename T>
+__global__ void kernelPreparePerVectorReadGroup(PerVectorReadPreparationGroup<T> group) {
+  const auto i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  preparePerVectorAttempt(group.tiles[blockIdx.y], i);
+}
+
+template <typename T>
+void preparePerVectorReadGroup(
+    const PerVectorReadPreparationGroup<T> &group, int count, int max_batch, cudaStream_t stream) {
+  constexpr int threads = 128;
+  const dim3 grid(1 + (max_batch - 1) / threads, count);
+  kernelPreparePerVectorReadGroup<<<grid, threads, 0, stream>>>(group);
+  CUDA_CALL(cudaGetLastError());
 }
 
 /*********************************************************************************/
 /* Input management with bound management*/
 template <typename T, typename InputIteratorT>
-__global__ void kernelInputBoundManagementBatch(
+__device__ void inputBoundManagementBatch(
     T *output,
     InputIteratorT input,
     const size_t size,
@@ -396,7 +443,9 @@ __global__ void kernelInputBoundManagementBatch(
     const T inp_noise_std,
     const T asymmetry,
     curandState *random_states,
-    const int *completed = nullptr) {
+    const int *completed,
+    const size_t tid,
+    const size_t total_threads) {
 
   const bool trans = trans_in;
   const size_t total_size = size * m_batch;
@@ -405,7 +454,14 @@ __global__ void kernelInputBoundManagementBatch(
   bool sr = sto_round && (res > (T)0.0);
   bool stoch_if = sr || std > (T)0.0;
 
-  STOCH_DEFINITIONS(stoch_if, total_size);
+  const size_t total_states = MIN(total_threads, total_size);
+  const T bu = bound_upper;
+  const T bl = bound_lower;
+  T stoch_value;
+  curandState local_state;
+  if (stoch_if && tid < total_states) {
+    local_state = random_states[tid];
+  }
 
   STRIDE_LOOP(
       total_size, value,
@@ -428,6 +484,40 @@ __global__ void kernelInputBoundManagementBatch(
       APPLY_ASYMMETRY;);
 
   STOCH_FINALIZE(stoch_if);
+}
+
+template <typename T, typename InputIteratorT>
+__global__ void kernelInputBoundManagementBatch(
+    T *output, InputIteratorT input, size_t size, size_t m_batch, bool trans,
+    const T *scale_values, T lower, T upper, T resolution, bool stochastic_rounding,
+    T noise, T asymmetry, curandState *random_states, const int *completed = nullptr) {
+  inputBoundManagementBatch(
+      output, input, size, m_batch, trans, scale_values, lower, upper, resolution,
+      stochastic_rounding, noise, asymmetry, random_states, completed,
+      static_cast<size_t>(blockDim.x) * blockIdx.x + threadIdx.x,
+      static_cast<size_t>(blockDim.x) * gridDim.x);
+}
+
+template <typename T>
+__global__ void kernelGroupPerVectorDac(PerVectorReadDacGroup<T> group) {
+  const auto &tile = group.tiles[blockIdx.y];
+  if (blockIdx.x >= tile.blocks) {
+    return;
+  }
+  inputBoundManagementBatch(
+      tile.output, tile.input, tile.width, tile.batch, tile.transposed, tile.scale, tile.lower,
+      tile.upper, tile.resolution, tile.stochastic_rounding, tile.noise, tile.asymmetry,
+      tile.rng, tile.completed,
+      static_cast<size_t>(tile.threads) * blockIdx.x + threadIdx.x,
+      static_cast<size_t>(tile.threads) * tile.blocks);
+}
+
+template <typename T>
+void applyPerVectorDacGroup(
+    const PerVectorReadDacGroup<T> &group, int count, int max_blocks, cudaStream_t stream) {
+  const dim3 grid(max_blocks, count);
+  kernelGroupPerVectorDac<<<grid, group.tiles[0].threads, 0, stream>>>(group);
+  CUDA_CALL(cudaGetLastError());
 }
 
 /*********************************************************************************/
@@ -590,6 +680,73 @@ __global__ void kernelOutputBoundManagement(
 /*Output Bound Management: Batch */
 
 template <typename T, typename OutputIteratorT>
+__device__ void outputBoundManagementBatch(
+    OutputIteratorT output,
+    const T *input,
+    const size_t size,
+    const size_t m_batch,
+    const bool trans_in, // true if batch is the first dimension
+    const T *scale_values,
+    int *exceeded_values_out, // ASSUMES TO BE INIT TO ZERO (InputBoundM)
+    int *any_exceeded_out,    // should be zero
+    const T out_noise,
+    const T bound_lower,
+    const T bound_upper,
+    const T resolution,
+    const bool sto_round,
+    const T out_scale,
+    const bool bm_test_negative_bound,
+    const T asymmetry,
+    curandState *random_states,
+    const int *completed,
+    const size_t tid,
+    const size_t total_threads) {
+
+  const bool trans = trans_in;
+  const T std = out_noise;
+  const size_t total_size = size * m_batch;
+  const T res = resolution;
+  const T osc = out_scale;
+  const bool sr = sto_round;
+  const bool stoch_if = sr || std > (T)0.0;
+  const bool test_neg = bm_test_negative_bound;
+
+  const size_t total_states = MIN(total_threads, total_size);
+  curandState local_state;
+  if (stoch_if && tid < total_states) {
+    local_state = random_states[tid];
+  }
+
+  int exceeded = 0;
+
+  STRIDE_LOOP(
+      total_size, value * osc,
+
+      size_t sidx = trans ? (idx % m_batch) : (idx / size);
+      if (completed && completed[sidx] != 0) {
+        continue;
+      }
+      int crossings;
+      value = readAdcValue(
+          value, scale_values[sidx], std, bound_lower, bound_upper, res, asymmetry,
+          sr, test_neg, local_state, crossings);
+      if (crossings) {
+        if (completed) {
+          atomicAdd(&exceeded_values_out[sidx], crossings);
+        } else {
+          exceeded_values_out[sidx] = 1;
+        }
+        exceeded += crossings;
+      });
+
+  STOCH_FINALIZE(stoch_if);
+
+  if (any_exceeded_out && exceeded > 0) {
+    atomicAdd(any_exceeded_out, 1);
+  }
+}
+
+template <typename T, typename OutputIteratorT>
 __global__ void kernelOutputBoundManagementBatch(
     OutputIteratorT output,
     const T *input,
@@ -610,61 +767,35 @@ __global__ void kernelOutputBoundManagementBatch(
     curandState *random_states,
     const int *completed = nullptr) {
 
-  const bool trans = trans_in;
-  const T std = out_noise;
-  const size_t total_size = size * m_batch;
-  const T res = resolution;
-  const T osc = out_scale;
-  const bool sr = sto_round;
-  const bool stoch_if = sr || std > (T)0.0;
-  const bool test_neg = bm_test_negative_bound;
+  outputBoundManagementBatch(
+      output, input, size, m_batch, trans_in, scale_values, exceeded_values_out, any_exceeded_out,
+      out_noise, bound_lower, bound_upper, resolution, sto_round, out_scale,
+      bm_test_negative_bound, asymmetry, random_states, completed,
+      static_cast<size_t>(blockDim.x) * blockIdx.x + threadIdx.x,
+      static_cast<size_t>(blockDim.x) * gridDim.x);
+}
 
-  STOCH_DEFINITIONS(stoch_if, total_size);
-
-  int exceeded = 0;
-
-  STRIDE_LOOP(
-      total_size, value * osc,
-
-      size_t sidx = trans ? (idx % m_batch) : (idx / size);
-      if (completed && completed[sidx] != 0) {
-        continue;
-      }
-      T local_scale = scale_values[sidx];
-
-      ADD_NOISE;
-
-      APPLY_ASYMMETRY;
-
-      DISCRETIZE_VALUE_STOCH;
-
-      if (value > bu) {
-        value = bu;
-        if (completed) {
-          atomicAdd(&exceeded_values_out[sidx], 1);
-        } else {
-          exceeded_values_out[sidx] = 1;
-        }
-        exceeded++;
-      } if (value < bl) {
-        value = bl;
-        if (test_neg) {
-          if (completed) {
-            atomicAdd(&exceeded_values_out[sidx], 1);
-          } else {
-            exceeded_values_out[sidx] = 1;
-          }
-          exceeded++;
-        }
-      }
-
-      APPLY_OUTPUT_NOISE_MANAGMENT(local_scale););
-
-  STOCH_FINALIZE(stoch_if);
-
-  if (exceeded > 0) {
-    atomicAdd(any_exceeded_out, 1);
+template <typename T>
+__global__ void kernelGroupPerVectorAdc(PerVectorReadAdcGroup<T> group) {
+  const auto &tile = group.tiles[blockIdx.y];
+  if (blockIdx.x >= tile.blocks) {
+    return;
   }
+  outputBoundManagementBatch(
+      tile.output, tile.product, static_cast<size_t>(tile.width), static_cast<size_t>(tile.batch),
+      false, tile.scale, tile.clipped, nullptr, tile.noise, tile.lower, tile.upper,
+      tile.resolution, tile.stochastic_rounding, tile.out_scale, tile.test_negative_bound,
+      tile.asymmetry, tile.rng, tile.completed,
+      static_cast<size_t>(tile.threads) * blockIdx.x + threadIdx.x,
+      static_cast<size_t>(tile.threads) * tile.blocks);
+}
+
+template <typename T>
+void applyPerVectorAdcGroup(
+    const PerVectorReadAdcGroup<T> &group, int count, int max_blocks, cudaStream_t stream) {
+  const dim3 grid(max_blocks, count);
+  kernelGroupPerVectorAdc<<<grid, group.tiles[0].threads, 0, stream>>>(group);
+  CUDA_CALL(cudaGetLastError());
 }
 
 /********************************************************************/
@@ -743,11 +874,19 @@ void InputOutputManager<T>::initWithInput(
     const int m_batch,
     const bool input_trans,
     const T add_out_scale,
-    const bool is_test) {
+    const bool is_test,
+    T *input_scratch,
+    T *output_scratch,
+    const T *shared_abs_max) {
 
   // save for apply
   io_ = &io;
-  per_vector_bm_ = io.bm_per_vector;
+  per_vector_bm_ = io.bm_per_vector && !io.isPerfect() &&
+                   (io.bound_management == BoundManagementType::Iterative ||
+                    io.bound_management == BoundManagementType::IterativeWorstCase) &&
+                   (io.mv_type == AnalogMVType::OnePass ||
+                    io.mv_type == AnalogMVType::PosNegSeparate);
+  bm_direct_output_ = nullptr;
   temp_trans_ = input_trans;
   temp_m_batch_ = m_batch;
   temp_out_scale_ = add_out_scale * io.out_scale;
@@ -771,33 +910,37 @@ void InputOutputManager<T>::initWithInput(
     // re-initialize batch buffer
     this->initializeBatchBuffer(m_batch);
   }
-  temp_input_applied_ = context_->template getSharedBuffer<T>(RPU_BUFFER_IN, input_elements);
-  temp_output_applied_ = context_->template getSharedBuffer<T>(RPU_BUFFER_OUT, output_elements);
+  external_scratch_ = input_scratch && output_scratch;
+  if (external_scratch_) {
+    temp_input_applied_ = input_scratch;
+    temp_output_applied_ = output_scratch;
+  } else {
+    temp_input_applied_ = context_->template getSharedBuffer<T>(RPU_BUFFER_IN, input_elements);
+    temp_output_applied_ = context_->template getSharedBuffer<T>(RPU_BUFFER_OUT, output_elements);
+  }
 
-  if (per_vector_bm_ && !io.isPerfect() && io.bound_management != BoundManagementType::None) {
-    if (io.bound_management != BoundManagementType::Iterative &&
-        io.bound_management != BoundManagementType::IterativeWorstCase) {
-      RPU_FATAL("Per-vector BM requires iterative bound management");
-    }
-    if (io.mv_type != AnalogMVType::OnePass && io.mv_type != AnalogMVType::PosNegSeparate) {
-      RPU_FATAL("Per-vector BM supports OnePass and PosNegSeparate MVMs");
-    }
+  if (per_vector_bm_) {
     if (per_vector_buffer_batch_ < m_batch) {
       per_vector_buffer_batch_ = m_batch;
       dev_bm_gain_ = RPU::make_unique<CudaArray<T>>(context_, m_batch);
-      dev_bm_output_ = RPU::make_unique<CudaArray<T>>(context_, output_elements);
       dev_bm_status_ = RPU::make_unique<CudaArray<int>>(context_, m_batch);
       dev_bm_failures_ = RPU::make_unique<CudaArray<int>>(context_, m_batch);
       dev_bm_completion_round_ = RPU::make_unique<CudaArray<int>>(context_, m_batch);
     }
-    dev_bm_status_->setConst(0);
-    dev_bm_failures_->setConst(0);
-    dev_bm_completion_round_->setConst(0);
-    dev_bound_exceeded_->setConst(0);
+    if (!external_scratch_) {
+      dev_bm_status_->setConst(0);
+      dev_bm_failures_->setConst(0);
+      dev_bm_completion_round_->setConst(0);
+      dev_bound_exceeded_->setConst(0);
+    }
   }
 
-  // noise management
-  this->noise_manager_->compute(dev_input, io.noise_management, io, m_batch, input_trans, is_test);
+  // AbsMax has no running state. A shared scale is transient and is
+  // consumed only by the first round of iterative per-vector BM.
+  shared_abs_max_ = shared_abs_max;
+  if (!shared_abs_max_) {
+    noise_manager_->compute(dev_input, io.noise_management, io, m_batch, input_trans, is_test);
+  }
 
   if (io.bound_management != BoundManagementType::None) {
     // add some logic for the bound management later
@@ -806,27 +949,52 @@ void InputOutputManager<T>::initWithInput(
   }
 }
 
+template <typename T>
+void InputOutputManager<T>::setPerVectorOutput(const T *input, const T *weights, T *output) {
+  if (!per_vector_bm_ || io_->mv_type != AnalogMVType::OnePass) {
+    return;
+  }
+  const size_t output_elements = static_cast<size_t>(temp_m_batch_) * out_size_;
+  const size_t input_elements = static_cast<size_t>(temp_m_batch_) * temp_in_size_;
+  const size_t weight_elements = static_cast<size_t>(temp_in_size_) * out_size_;
+  const auto destination = reinterpret_cast<std::uintptr_t>(output);
+  const auto overlaps_output = [destination, output_elements](const T *source, size_t size) {
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    if (address < destination) {
+      return (destination - address) / sizeof(T) < size;
+    }
+    return (address - destination) / sizeof(T) < output_elements;
+  };
+
+  if (!overlaps_output(input, input_elements) && !overlaps_output(weights, weight_elements) &&
+      !overlaps_output(temp_input_applied_, input_elements) &&
+      !overlaps_output(temp_output_applied_, output_elements)) {
+    bm_direct_output_ = output;
+  }
+}
+
 template <typename T> void InputOutputManager<T>::releaseBuffer() {
-  context_->template releaseSharedBuffer<T>(RPU_BUFFER_IN);
-  context_->template releaseSharedBuffer<T>(RPU_BUFFER_OUT);
+  if (!external_scratch_) {
+    if (temp_input_applied_) {
+      context_->template releaseSharedBuffer<T>(RPU_BUFFER_IN);
+    }
+    if (temp_output_applied_) {
+      context_->template releaseSharedBuffer<T>(RPU_BUFFER_OUT);
+    }
+  }
+  external_scratch_ = false;
+  shared_abs_max_ = nullptr;
   temp_input_applied_ = nullptr;
   temp_output_applied_ = nullptr;
+  bm_direct_output_ = nullptr;
 }
 
 template <typename T>
 template <typename InputIteratorT>
-void InputOutputManager<T>::applyToInputWithBoundManagement(
-    InputIteratorT dev_input, int *retry_candidates) {
-
-  cudaStream_t s = context_->getStream();
-  const int m_batch = temp_m_batch_;
-  (void)RPU::cuda::checkedPositiveSize(m_batch, "input-bound batch");
-
+void InputOutputManager<T>::advanceBoundManagement(InputIteratorT dev_input) {
   if (temp_in_size_ != in_size_) {
     RPU_FATAL("flexible in_size not suported");
   }
-  const int in_size = in_size_;
-  const size_t input_size = RPU::cuda::checkedPositiveSize(in_size, "input-bound size");
 
   // this will be called within a loop until all are not exceeded
   reduction_due_to_bound_management_ *= bound_management_factor_;
@@ -838,7 +1006,8 @@ void InputOutputManager<T>::applyToInputWithBoundManagement(
     if (io_->noise_management != NoiseManagementType::AbsMaxNPSum) {
       // recompute.
       this->noise_manager_->compute(
-          dev_input, NoiseManagementType::AbsMaxNPSum, *io_, m_batch, temp_trans_, temp_is_test_);
+          dev_input, NoiseManagementType::AbsMaxNPSum, *io_, temp_m_batch_, temp_trans_,
+          temp_is_test_);
     }
     reduction_due_to_bound_management_ = 1.0;
   }
@@ -847,32 +1016,69 @@ void InputOutputManager<T>::applyToInputWithBoundManagement(
     std::cout << "Bound management already at " << reduction_due_to_bound_management_ << "\n";
   }
 
-  T *nm_scale_values = noise_manager_->getScaleValues();
+}
+
+template <typename T>
+PerVectorReadPreparation<T> InputOutputManager<T>::perVectorReadPreparation() const {
+  const bool worst_case = io_->bound_management == BoundManagementType::IterativeWorstCase;
+  const bool has_nm =
+      io_->noise_management != NoiseManagementType::None ||
+      (bound_management_round_ > 1 && worst_case);
+  const T *nm_values = shared_abs_max_ ? shared_abs_max_ : noise_manager_->getScaleValues();
+  return {
+      has_nm ? nm_values : nullptr,
+      dev_scale_values_->getData(), dev_bm_gain_->getData(), dev_bm_status_->getData(),
+      dev_bound_exceeded_->getData(), dev_bm_failures_->getData(),
+      dev_bm_completion_round_->getData(), temp_m_batch_, bound_management_round_ == 1,
+      bound_management_round_ == 2 && worst_case,
+      io_->noise_management == NoiseManagementType::AverageAbsMaxSingleValue ||
+          io_->noise_management == NoiseManagementType::AbsMaxSingleValue};
+}
+
+template <typename T>
+PerVectorReadDac<T> InputOutputManager<T>::perVectorDac() {
+  const size_t input_size = RPU::cuda::checkedPositiveSize(in_size_, "input-bound size");
+  const int m_batch = temp_m_batch_;
+  const int nblocks = getInBlocksBatch(m_batch);
+  // The tile retains the regular DAC's thread layout and private RNG ownership.
+  auto *random_states = context_->getRandomStates(MIN(nblocks * nthreads_, m_batch * input_size));
+  return {temp_input_applied_, nullptr, dev_scale_values_->getData(), random_states,
+          dev_bm_status_->getData(), in_size_, m_batch, nblocks, nthreads_, -io_->inp_bound,
+          io_->inp_bound, io_->inp_res, io_->inp_noise, io_->inp_asymmetry, io_->inp_sto_round,
+          temp_trans_};
+}
+
+template <typename T>
+template <typename InputIteratorT>
+void InputOutputManager<T>::applyPerVectorDac(InputIteratorT dev_input, bool skip_dac) {
+  const auto dac = perVectorDac();
+  if (!skip_dac) {
+    kernelInputBoundManagementBatch<<<dac.blocks, dac.threads, 0, context_->getStream()>>>(
+        dac.output, dev_input, dac.width, dac.batch, dac.transposed, dac.scale, dac.lower,
+        dac.upper, dac.resolution, dac.stochastic_rounding, dac.noise, dac.asymmetry,
+        dac.rng, dac.completed);
+  }
+}
+
+template <typename T>
+template <typename InputIteratorT>
+void InputOutputManager<T>::applyToInputWithBoundManagement(
+    InputIteratorT dev_input, bool prepare_only, int *retry_candidates) {
+  cudaStream_t s = context_->getStream();
+  const int m_batch = temp_m_batch_;
+  (void)RPU::cuda::checkedPositiveSize(m_batch, "input-bound batch");
+  const size_t input_size = RPU::cuda::checkedPositiveSize(in_size_, "input-bound size");
+  advanceBoundManagement(dev_input);
 
   if (per_vector_bm_) {
     const int blocks = context_->getNBlocks(m_batch, nthreads_);
-    kernelPreparePerVectorAttempt<<<blocks, nthreads_, 0, s>>>(
-        m_batch, bound_management_round_ == 1,
-        bound_management_round_ == 2 &&
-            io_->bound_management == BoundManagementType::IterativeWorstCase,
-        io_->noise_management == NoiseManagementType::AverageAbsMaxSingleValue ||
-            io_->noise_management == NoiseManagementType::AbsMaxSingleValue,
-        io_->noise_management != NoiseManagementType::None ||
-                (bound_management_round_ > 1 &&
-                 io_->bound_management == BoundManagementType::IterativeWorstCase)
-            ? nm_scale_values : nullptr,
-        dev_scale_values_->getData(), dev_bm_gain_->getData(), dev_bm_status_->getData(),
-        dev_bound_exceeded_->getData());
-    dev_any_exceeded_->setConst(0);
-    int nblocks = getInBlocksBatch(m_batch);
-    kernelInputBoundManagementBatch<<<nblocks, nthreads_, 0, s>>>(
-        temp_input_applied_, dev_input, in_size, m_batch, temp_trans_, dev_scale_values_->getData(),
-        -io_->inp_bound, io_->inp_bound, io_->inp_res, io_->inp_sto_round, io_->inp_noise,
-        io_->inp_asymmetry, context_->getRandomStates(MIN(nblocks * nthreads_, m_batch * input_size)),
-        dev_bm_status_->getData());
+    kernelPreparePerVectorAttempt<<<blocks, nthreads_, 0, s>>>(perVectorReadPreparation());
+    applyPerVectorDac(dev_input, prepare_only);
     return;
   }
 
+  const int in_size = in_size_;
+  T *nm_scale_values = noise_manager_->getScaleValues();
   if (m_batch == RPU_IO_USE_SINGLE_BATCH_VERSION) {
     int nblocks_im = getInBlocks();
     LAUNCH_NM_KERNEL(
@@ -920,6 +1126,26 @@ void InputOutputManager<T>::applyToInputWithBoundManagement(
 }
 
 template <typename T>
+PerVectorReadPreparation<T>
+InputOutputManager<T>::prepareBatchedPerVectorInput(const T *dev_input) {
+  advanceBoundManagement(dev_input);
+  return perVectorReadPreparation();
+}
+
+template <typename T>
+void InputOutputManager<T>::applyBatchedPerVectorInput(
+    const T *dev_input, bool shared_dac, bool prepared, PerVectorReadDac<T> *deferred) {
+  if (deferred) {
+    *deferred = perVectorDac();
+    deferred->input = dev_input;
+  } else if (prepared) {
+    applyPerVectorDac(dev_input, shared_dac);
+  } else {
+    applyToInputWithBoundManagement(dev_input, shared_dac);
+  }
+}
+
+template <typename T>
 template <typename InputIteratorT>
 void InputOutputManager<T>::applyToInput(InputIteratorT dev_input, int *retry_candidates) {
   if (io_->isPerfect()) {
@@ -931,7 +1157,7 @@ void InputOutputManager<T>::applyToInput(InputIteratorT dev_input, int *retry_ca
     return;
   }
   if (io_->bound_management != BoundManagementType::None) {
-    applyToInputWithBoundManagement(dev_input, retry_candidates);
+    applyToInputWithBoundManagement(dev_input, false, retry_candidates);
   } else {
     cudaStream_t s = context_->getStream();
     const int m_batch = temp_m_batch_;
@@ -969,6 +1195,49 @@ void InputOutputManager<T>::applyToInput(InputIteratorT dev_input, int *retry_ca
 }
 
 template <typename T>
+void InputOutputManager<T>::applyPerVectorOutput(
+    const bool out_trans, const bool with_out_noise, int *pending, T *output,
+    PerVectorReadFinish<T> *deferred, PerVectorReadAdc<T> *deferred_adc) {
+  const int m_batch = temp_m_batch_;
+  const size_t output_size = static_cast<size_t>(out_size_);
+  const int nblocks_om_batch = getOutBlocksBatch(m_batch);
+  cudaStream_t s = context_->getStream();
+  auto *random = context_->getRandomStates(MIN(nblocks_om_batch * nthreads_, output_size * m_batch));
+  const T noise = with_out_noise ? io_->out_noise : (T)0.0;
+  // Completed rows are skipped before noise, ADC, flags, and writes.
+  if (deferred_adc) {
+    if (!deferred || out_trans) {
+      RPU_FATAL("Batched per-vector ADC requires dense outputs and deferred BM completion");
+    }
+    *deferred_adc = {
+        output, temp_output_applied_, dev_scale_values_->getData(), dev_bound_exceeded_->getData(),
+        random, dev_bm_status_->getData(), out_size_, m_batch, nblocks_om_batch, nthreads_,
+        noise, -io_->out_bound, io_->out_bound, io_->out_res, temp_out_scale_, io_->out_asymmetry,
+        io_->out_sto_round, io_->bm_test_negative_bound};
+  } else {
+    kernelOutputBoundManagementBatch<<<nblocks_om_batch, nthreads_, 0, s>>>(
+        output, temp_output_applied_, out_size_, m_batch, out_trans, dev_scale_values_->getData(),
+        dev_bound_exceeded_->getData(), nullptr, noise, -io_->out_bound, io_->out_bound,
+        io_->out_res, io_->out_sto_round, temp_out_scale_, io_->bm_test_negative_bound,
+        io_->out_asymmetry, random, dev_bm_status_->getData());
+  }
+  const PerVectorReadFinish<T> finish{
+      dev_bound_exceeded_->getData(), dev_bm_status_->getData(), dev_bm_failures_->getData(),
+      dev_bm_completion_round_->getData(), dev_bm_gain_->getData(), pending, m_batch,
+      bound_management_round_, (T)io_->max_bm_factor,
+      io_->inp_res > (T)0.0 ? io_->max_bm_res / io_->inp_res : (T)-1.0};
+  if (deferred) {
+    *deferred = finish;
+    return;
+  }
+  if (pending == dev_any_exceeded_->getData()) {
+    // The serial path uses a tile-local pending flag.
+    dev_any_exceeded_->setConst(0);
+  }
+  kernelFinishPerVectorAttempt<<<context_->getNBlocks(m_batch, nthreads_), nthreads_, 0, s>>>(finish);
+}
+
+template <typename T>
 template <typename OutputIteratorT>
 bool InputOutputManager<T>::applyToOutputWithBoundManagement(
     OutputIteratorT dev_output, const bool out_trans, const bool with_out_noise) {
@@ -980,29 +1249,24 @@ bool InputOutputManager<T>::applyToOutputWithBoundManagement(
   int nblocks_om_batch = getOutBlocksBatch(m_batch);
 
   if (per_vector_bm_) {
-    // Always stage independently of shared MVM scratch and output iterators.
-    // Completed rows are skipped before noise, ADC, flags, and writes.
-    kernelOutputBoundManagementBatch<<<nblocks_om_batch, nthreads_, 0, s>>>(
-        dev_bm_output_->getData(), temp_output_applied_, out_size_, m_batch, out_trans,
-        dev_scale_values_->getData(), dev_bound_exceeded_->getData(),
-        dev_any_exceeded_->getData(), with_out_noise ? io_->out_noise : (T)0.0,
-        -io_->out_bound, io_->out_bound, io_->out_res, io_->out_sto_round,
-        temp_out_scale_, io_->bm_test_negative_bound, io_->out_asymmetry,
-        context_->getRandomStates(MIN(nblocks_om_batch * nthreads_, output_size * m_batch)),
-        dev_bm_status_->getData());
-    dev_any_exceeded_->setConst(0);
-    kernelFinishPerVectorAttempt<<<context_->getNBlocks(m_batch, nthreads_), nthreads_, 0, s>>>(
-        m_batch, bound_management_round_, dev_bound_exceeded_->getData(),
-        dev_bm_status_->getData(), dev_bm_failures_->getData(),
-        dev_bm_completion_round_->getData(), dev_bm_gain_->getData(), (T)io_->max_bm_factor,
-        io_->inp_res > (T)0.0 ? io_->max_bm_res / io_->inp_res : (T)-1.0,
-        dev_any_exceeded_->getData());
+    const size_t output_elements = output_size * m_batch;
+    T *output = bm_direct_output_;
+    if (!output) {
+      if (!dev_bm_output_ || dev_bm_output_->getSize() < output_elements) {
+        dev_bm_output_ = RPU::make_unique<CudaArray<T>>(context_, output_elements);
+      }
+      output = dev_bm_output_->getData();
+    }
+    int *pending = dev_any_exceeded_->getData();
+    applyPerVectorOutput(out_trans, with_out_noise, pending, output);
     dev_any_exceeded_->copyTo(h_exceeded_);
     if (*h_exceeded_ != 0) {
       return false;
     }
-    RPU::math::copyWithIterator(
-        context_, dev_output, dev_bm_output_->getDataConst(), m_batch * output_size);
+    if (!bm_direct_output_) {
+      RPU::math::copyWithIterator(context_, dev_output, static_cast<const T *>(output),
+                                  output_elements);
+    }
     return true;
   }
 
@@ -1097,7 +1361,7 @@ void InputOutputManager<T>::dumpExtra(RPU::state_t &extra, const std::string pre
   noise_manager_->dumpExtra(state, "noise_manager");
   // output_maximizer_->dumpExtra(state, "output_maximizer");
 
-  if (per_vector_bm_ && dev_bm_gain_ && io_ &&
+  if (checkpoint_bm_diagnostics && per_vector_bm_ && dev_bm_gain_ && io_ &&
       !io_->isPerfect() && io_->bound_management != BoundManagementType::None) {
     // Diagnostics only: these fields do not resume an in-flight read.
     RPU::insert(state, "bm_rounds", bound_management_round_);
@@ -1129,24 +1393,126 @@ void InputOutputManager<T>::loadExtra(
   // output_maximizer_->loadExtra(state, "output_maximizer", strict);
 }
 
+namespace {
+
+__global__ void kernelPackTileReadInputs(
+    TileReadInputGroup group, float *packed, uint64_t *offsets) {
+  const auto &tile = group.tiles[blockIdx.y];
+  const int64_t row_step = static_cast<int64_t>(gridDim.x) * blockDim.y;
+  if (offsets && blockIdx.y + 1 == gridDim.y && blockIdx.x == 0 &&
+      threadIdx.x == 0 && threadIdx.y == 0) {
+    offsets[group.rows] = static_cast<uint64_t>(group.elements);
+  }
+  for (int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y;
+       row < tile.rows; row += row_step) {
+    const auto base = tile.element_offset + row * tile.width;
+    if (offsets && threadIdx.x == 0) {
+      offsets[tile.row_offset + row] = static_cast<uint64_t>(base);
+    }
+    for (int col = threadIdx.x; col < tile.width; col += blockDim.x) {
+      const float value = tile.values[row * tile.row_stride + col * tile.column_stride];
+      packed[base + col] = __fmul_rn(value, tile.scale[col * tile.scale_stride]);
+    }
+  }
+}
+
+__device__ float tileReadValue(
+    const TileReadTerm &term, int64_t index, int64_t row, int64_t col) {
+  if (term.active && !term.active[row]) {
+    return 0.0f;
+  }
+  const float value = term.values[index];
+  const float mapped = term.scale ? __fmul_rn(value, term.scale[col * term.scale_stride]) : value;
+  return term.row_scale ? __fmul_rn(term.row_scale[row], mapped) : mapped;
+}
+
+__global__ void kernelReduceTileReads(float *output, const TileReadReduction reduction) {
+  const auto &band = reduction.bands[blockIdx.y];
+  const int64_t row_step = static_cast<int64_t>(gridDim.x) * blockDim.y;
+  for (int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y;
+       row < reduction.rows; row += row_step) {
+    for (int64_t col = threadIdx.x; col < band.width; col += blockDim.x) {
+      const int64_t index = row * band.width + col;
+      auto &destination = output[row * reduction.output_width + band.offset + col];
+      int term = band.first;
+      float sum = band.overwrite ? tileReadValue(reduction.terms[term++], index, row, col) : destination;
+      for (; term < band.first + band.count; ++term) {
+        sum = __fadd_rn(sum, tileReadValue(reduction.terms[term], index, row, col));
+      }
+      destination = sum;
+    }
+  }
+}
+
+} // namespace
+
+void packTileReadInputs(
+    const TileReadInputGroup &group, int count, int max_batch, float *packed,
+    uint64_t *offsets, cudaStream_t stream) {
+  const dim3 threads(32, 4);
+  const dim3 grid(std::min(4096, 1 + (max_batch - 1) / int(threads.y)), count);
+  kernelPackTileReadInputs<<<grid, threads, 0, stream>>>(group, packed, offsets);
+  CUDA_CALL(cudaGetLastError());
+}
+
+void reducePackedReadAbsMax(
+    const float *packed, const uint64_t *offsets, float *scales, int segments,
+    void *workspace, std::size_t &workspace_bytes, cudaStream_t stream) {
+  // Match the native Maximizer's value type, segment offsets and reduction.
+  CUDA_CALL(RPU_CUB_NS_QUALIFIER DeviceSegmentedReduce::Reduce(
+      workspace, workspace_bytes, packed, scales, segments, offsets, offsets + 1,
+      CustomMaxAbs{}, 0.0f, stream));
+}
+
+void reduceTileReads(
+    float *output, const TileReadReduction &reduction, int bands, cudaStream_t stream) {
+  const dim3 threads(32, 4);
+  const dim3 grid(
+      static_cast<unsigned int>(std::min<int64_t>(4096, 1 + (reduction.rows - 1) / threads.y)),
+      bands);
+  kernelReduceTileReads<<<grid, threads, 0, stream>>>(output, reduction);
+  CUDA_CALL(cudaGetLastError());
+}
+
 // init necessary templates..
 #define OARG(NUM_T) , const bool, const bool
 #define RETRY_ARG , int *
 #define IARG(NUM_T)                                                                                \
-  , const IOMetaParameter<NUM_T> &, const int, const int, const bool, const NUM_T, const bool
+  , const IOMetaParameter<NUM_T> &, const int, const int, const bool, const NUM_T, const bool,        \
+      NUM_T *, NUM_T *, const NUM_T *
 
+template void preparePerVectorReadGroup<float>(
+    const PerVectorReadPreparationGroup<float> &, int, int, cudaStream_t);
+template void applyPerVectorDacGroup<float>(
+    const PerVectorReadDacGroup<float> &, int, int, cudaStream_t);
+template void applyPerVectorAdcGroup<float>(
+    const PerVectorReadAdcGroup<float> &, int, int, cudaStream_t);
+template void finishPerVectorReadGroup<float>(
+    const PerVectorReadFinishGroup<float> &, int, int, cudaStream_t);
 template class InputOutputManager<float>;
 RPU_GEN_IITER_TEMPLATES(float, void, InputOutputManager<float>::applyToInput, RETRY_ARG);
 RPU_GEN_IITER_TEMPLATES(float, void, InputOutputManager<float>::initWithInput, IARG(float));
 RPU_GEN_OITER_TEMPLATES(float, bool, InputOutputManager<float>::applyToOutput, OARG(float));
 
 #ifdef RPU_USE_DOUBLE
+template void preparePerVectorReadGroup<double>(
+    const PerVectorReadPreparationGroup<double> &, int, int, cudaStream_t);
+template void applyPerVectorAdcGroup<double>(
+    const PerVectorReadAdcGroup<double> &, int, int, cudaStream_t);
+template void finishPerVectorReadGroup<double>(
+    const PerVectorReadFinishGroup<double> &, int, int, cudaStream_t);
 template class InputOutputManager<double>;
 RPU_GEN_IITER_TEMPLATES(double, void, InputOutputManager<double>::applyToInput, RETRY_ARG);
 RPU_GEN_IITER_TEMPLATES(double, void, InputOutputManager<double>::initWithInput, IARG(double));
 RPU_GEN_OITER_TEMPLATES(double, bool, InputOutputManager<double>::applyToOutput, OARG(double));
 #endif
 #ifdef RPU_USE_FP16
+template void preparePerVectorReadGroup<half_t>(
+    const PerVectorReadPreparationGroup<half_t> &, int, int, cudaStream_t);
+template void applyPerVectorAdcGroup<half_t>(
+    const PerVectorReadAdcGroup<half_t> &, int, int, cudaStream_t);
+template void finishPerVectorReadGroup<half_t>(
+    const PerVectorReadFinishGroup<half_t> &, int, int, cudaStream_t);
 template class InputOutputManager<half_t>;
 RPU_GEN_IITER_TEMPLATES(half_t, void, InputOutputManager<half_t>::applyToInput, RETRY_ARG);
 RPU_GEN_IITER_TEMPLATES(half_t, void, InputOutputManager<half_t>::initWithInput, IARG(half_t));
@@ -1173,4 +1539,84 @@ RPU_GEN_OITER_TEMPLATES(half_t, bool, InputOutputManager<half_t>::applyToOutput,
 #undef ADD_NOISE
 
 #undef LAUNCH_NM_KERNEL
+} // namespace RPU
+
+// Compile the archived I/O code with two additional launch geometries.
+#include "wide_io.h"
+
+namespace RPU {
+namespace {
+
+__global__ void kernelWideDac(WideDacGroup group) {
+  const auto &tile = group.tiles[blockIdx.y];
+  if (blockIdx.x >= tile.blocks) {
+    return;
+  }
+  inputBoundManagementBatch(
+      tile.output, tile.input, tile.width, tile.batch, tile.transposed, tile.scale, tile.lower,
+      tile.upper, tile.resolution, tile.stochastic_rounding, tile.noise, tile.asymmetry,
+      tile.rng, tile.completed,
+      static_cast<size_t>(tile.threads) * blockIdx.x + threadIdx.x,
+      static_cast<size_t>(tile.threads) * tile.blocks);
+}
+
+__global__ void kernelWideAdc(WideAdcGroup group) {
+  const auto &tile = group.tiles[blockIdx.y];
+  if (blockIdx.x >= tile.blocks) {
+    return;
+  }
+  outputBoundManagementBatch(
+      tile.output, tile.product, tile.width, tile.batch, false, tile.scale, tile.clipped, nullptr,
+      tile.noise, tile.lower, tile.upper, tile.resolution, tile.stochastic_rounding, tile.out_scale,
+      tile.test_negative_bound, tile.asymmetry, tile.rng, tile.completed,
+      static_cast<size_t>(tile.threads) * blockIdx.x + threadIdx.x,
+      static_cast<size_t>(tile.threads) * tile.blocks);
+}
+
+} // namespace
+
+void applyWideDac(const WideDacGroup &group, int count, int max_blocks, cudaStream_t stream) {
+  const dim3 grid(max_blocks, count);
+  kernelWideDac<<<grid, group.tiles[0].threads, 0, stream>>>(group);
+  CUDA_CALL(cudaGetLastError());
+}
+
+void applyWideAdc(const WideAdcGroup &group, int count, int max_blocks, cudaStream_t stream) {
+  const dim3 grid(max_blocks, count);
+  kernelWideAdc<<<grid, group.tiles[0].threads, 0, stream>>>(group);
+  CUDA_CALL(cudaGetLastError());
+}
+
+} // namespace RPU
+
+#include "one_hot_product.h"
+
+namespace RPU {
+namespace {
+
+__global__ void kernelOneHotProduct(OneHotProductGroup group) {
+  const auto &tile = group.tiles[blockIdx.y];
+  const int first_row = blockIdx.x * blockDim.y + threadIdx.y;
+  for (int row = first_row; row < tile.rows; row += gridDim.x * blockDim.y) {
+    const int64_t address = tile.coordinates[row];
+    const bool valid = address >= 0 && address < tile.inputs;
+    const float input = valid ? tile.dac[row * tile.inputs + address] : 0.0f;
+    for (int col = threadIdx.x; col < tile.outputs; col += blockDim.x) {
+      auto &output = tile.result[row * tile.outputs + col];
+      output = valid ? __fmaf_rn(tile.weights[col * tile.inputs + address], input, 0.0f) : 0.0f;
+    }
+  }
+}
+
+} // namespace
+
+void computeOneHotProducts(
+    const OneHotProductGroup &group, int count, int max_rows, cudaStream_t stream) {
+  constexpr int rows = 4;
+  const dim3 threads(32, rows);
+  const dim3 grid(std::min(4096, (max_rows - 1) / rows + 1), count);
+  kernelOneHotProduct<<<grid, threads, 0, stream>>>(group);
+  CUDA_CALL(cudaGetLastError());
+}
+
 } // namespace RPU

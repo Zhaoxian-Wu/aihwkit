@@ -10,9 +10,12 @@
 #include "cuda_util.h"
 #include "maximizer.h"
 #include "noise_manager.h"
+#include "per_vector_read.h"
 #include "rpu_pulsed.h"
 
 namespace RPU {
+
+template <typename T> class ForwardBackwardPassIOManagedCuda;
 
 template <typename T> class InputOutputManager {
 
@@ -33,15 +36,30 @@ public:
       const int m_batch = 1,
       const bool trans = false,
       const T add_out_scale = 1.0,
-      const bool is_test = false); // additional output scaling (takes add_out_scale*io->out_scale)
+      const bool is_test = false,
+      T *input_scratch = nullptr,
+      T *output_scratch = nullptr,
+      const T *shared_abs_max = nullptr);
 
   // The optional mask receives the rows whose scale is updated for a shared BM retry.
   template <typename InputIteratorT>
   void applyToInput(InputIteratorT dev_input, int *retry_candidates = nullptr);
 
+  PerVectorReadPreparation<T> prepareBatchedPerVectorInput(const T *dev_input);
+  void applyBatchedPerVectorInput(
+      const T *dev_input, bool shared_dac, bool prepared, PerVectorReadDac<T> *deferred = nullptr);
+  const T *getAbsMaxScale() const {
+    return shared_abs_max_ ? shared_abs_max_ : noise_manager_->getScaleValues();
+  }
+
   template <typename OutputIteratorT>
   bool applyToOutput(
       OutputIteratorT dev_output, const bool trans = false, const bool with_out_noise = true);
+
+  // The caller clears pending on the same stream before the batched round.
+  void applyPerVectorOutput(
+      bool trans, bool with_out_noise, int *pending, T *output,
+      PerVectorReadFinish<T> *deferred = nullptr, PerVectorReadAdc<T> *deferred_adc = nullptr);
 
   // only valid after init
   inline T *getInBuffer() const { return temp_input_applied_; };
@@ -104,6 +122,11 @@ public:
   inline const IOMetaParameter<T> &getIO() const { return *io_; };
 
 private:
+  friend class ForwardBackwardPassIOManagedCuda<T>;
+
+  // Bind a dense destination that remains valid throughout this read's retries.
+  void setPerVectorOutput(const T *input, const T *weights, T *output);
+
   void applyOutputWeightNoise(const bool out_trans);
   void applyOutputNonIdealities(const T *dev_weights, const bool out_trans);
   void applyOutputPCMReadNoise(const T *dev_weights, const bool out_trans);
@@ -113,7 +136,16 @@ private:
   void setOutSize(int out_size);
 
   template <typename InputIteratorT>
-  void applyToInputWithBoundManagement(InputIteratorT dev_input, int *retry_candidates);
+  void advanceBoundManagement(InputIteratorT dev_input);
+  PerVectorReadPreparation<T> perVectorReadPreparation() const;
+  PerVectorReadDac<T> perVectorDac();
+
+  template <typename InputIteratorT>
+  void applyPerVectorDac(InputIteratorT dev_input, bool skip_dac);
+
+  template <typename InputIteratorT>
+  void applyToInputWithBoundManagement(
+      InputIteratorT dev_input, bool prepare_only, int *retry_candidates = nullptr);
 
   template <typename OutputIteratorT>
   bool applyToOutputWithBoundManagement(
@@ -140,6 +172,7 @@ private:
   // Transient read state. Status: 0 active, 1 success, 2 factor limit, 3 resolution limit.
   std::unique_ptr<CudaArray<T>> dev_bm_gain_ = nullptr;
   std::unique_ptr<CudaArray<T>> dev_bm_output_ = nullptr;
+  T *bm_direct_output_ = nullptr;
   std::unique_ptr<CudaArray<int>> dev_bm_status_ = nullptr;
   std::unique_ptr<CudaArray<int>> dev_bm_failures_ = nullptr;
   std::unique_ptr<CudaArray<int>> dev_bm_completion_round_ = nullptr;
@@ -151,6 +184,8 @@ private:
   const IOMetaParameter<T> *io_;
   T *temp_input_applied_ = nullptr;
   T *temp_output_applied_ = nullptr;
+  bool external_scratch_ = false;
+  const T *shared_abs_max_ = nullptr;
 
   std::unique_ptr<CudaArray<T>> dev_scale_values_ = nullptr;
   std::unique_ptr<CudaArray<int>> dev_bound_exceeded_ = nullptr;

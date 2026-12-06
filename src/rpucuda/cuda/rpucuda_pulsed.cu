@@ -580,6 +580,117 @@ template <typename T> void RPUCudaPulsed<T>::applyWeightUpdate(T *dw_and_current
 /*********************************************************************************/
 /* FORWARD */
 
+template <typename T> bool RPUCudaPulsed<T>::supportsBatchedRead(bool backward) {
+  const auto &io = backward ? getMetaPar().b_io : getMetaPar().f_io;
+  return this->hasInternalContext() && !io.isPerfect() && io.bm_per_vector &&
+         io.mv_type == AnalogMVType::OnePass &&
+         (io.bound_management == BoundManagementType::Iterative ||
+          io.bound_management == BoundManagementType::IterativeWorstCase);
+}
+
+template <typename T>
+bool RPUCudaPulsed<T>::canShareBatchedInputWith(
+    const RPUCudaPulsed<T> &other, bool backward) const {
+  const auto &io = backward ? getMetaPar().b_io : getMetaPar().f_io;
+  const auto &peer = backward ? other.getMetaPar().b_io : other.getMetaPar().f_io;
+  auto deterministic = [](const IOMetaParameter<T> &param) {
+    return param.noise_management == NoiseManagementType::AbsMax &&
+           param.bound_management == BoundManagementType::Iterative &&
+           param.inp_noise == (T)0 && !param.inp_sto_round &&
+           param.ir_drop <= (T)0 && !param.hasVoltageOffsets() &&
+           param.w_noise_type == OutputWeightNoiseType::None;
+  };
+  return deterministic(io) && deterministic(peer) && io.nm_thres == peer.nm_thres &&
+         io.inp_bound == peer.inp_bound && io.inp_res == peer.inp_res &&
+         io.inp_asymmetry == peer.inp_asymmetry;
+}
+
+template <typename T> const T *RPUCudaPulsed<T>::getBatchedReadAbsMax(bool backward) const {
+  return (backward ? b_iom_ : f_iom_)->getAbsMaxScale();
+}
+
+template <typename T>
+void RPUCudaPulsed<T>::beginBatchedRead(
+    const T *input, int batch, bool backward, bool is_test, T *input_scratch, T *output_scratch,
+    const T *shared_abs_max) {
+  auto &iom = *(backward ? b_iom_ : f_iom_);
+  const auto &io = backward ? getMetaPar().b_io : getMetaPar().f_io;
+  iom.initWithInput(
+      input, io, backward ? this->getDSize() : this->getXSize(), batch, false,
+      backward ? this->getBwdAlpha() : this->getFwdAlpha(), !backward && is_test, input_scratch,
+      output_scratch, shared_abs_max);
+}
+
+template <typename T>
+PerVectorReadPreparation<T>
+RPUCudaPulsed<T>::prepareBatchedReadAttempt(const T *input, bool backward) {
+  return (backward ? b_iom_ : f_iom_)->prepareBatchedPerVectorInput(input);
+}
+
+template <typename T>
+void RPUCudaPulsed<T>::enqueueBatchedReadAttempt(
+    const T *input, T *output, bool backward, bool is_test, int *pending, T *shared_dac,
+    PerVectorReadFinish<T> *deferred, bool prepared, T *product,
+    PerVectorReadAdc<T> *deferred_adc) {
+  auto &iom = *(backward ? b_iom_ : f_iom_);
+  T *private_dac = iom.getInBuffer();
+  T *private_product = iom.getOutBuffer();
+  if (product) {
+    iom.setOutBuffer(product);
+  }
+  iom.applyBatchedPerVectorInput(input, shared_dac != nullptr, prepared);
+  if (shared_dac) {
+    iom.setInBuffer(shared_dac);
+  }
+  fb_pass_->computePerVectorReadAttempt(
+      this->getFBWeightsCuda(!backward && is_test), output, iom, backward, pending, deferred,
+      deferred_adc);
+  iom.setInBuffer(private_dac);
+  iom.setOutBuffer(private_product);
+}
+
+template <typename T>
+bool RPUCudaPulsed<T>::supportsGroupedTileProduct(bool backward, int batch) const {
+  const auto &io = backward ? getMetaPar().b_io : getMetaPar().f_io;
+  // DAC and ADC use their normal implementation. Effects implemented in
+  // the native GEMM path require the original single-tile product.
+  return this->getXSize() == 128 && this->getDSize() == 128 &&
+         (batch == 8192 || batch == 40960) && io.ir_drop <= (T)0.0 &&
+         !io.hasVoltageOffsets() && io.w_noise_type == OutputWeightNoiseType::None;
+}
+
+template <typename T>
+const T *RPUCudaPulsed<T>::getBatchedReadWeights(bool backward, bool is_test) const {
+  return this->getFBWeightsCuda(!backward && is_test);
+}
+
+template <typename T>
+const T *RPUCudaPulsed<T>::stageBatchedReadDac(
+    const T *input, bool backward, bool prepared, T *dac, const T *shared_dac,
+    PerVectorReadDac<T> *deferred) {
+  auto &iom = *(backward ? b_iom_ : f_iom_);
+  auto *original = iom.getInBuffer();
+  iom.setInBuffer(dac);
+  iom.applyBatchedPerVectorInput(input, shared_dac != nullptr, prepared, deferred);
+  iom.setInBuffer(original);
+  return shared_dac ? shared_dac : dac;
+}
+
+template <typename T>
+void RPUCudaPulsed<T>::enqueueBatchedReadOutput(
+    T *product, T *output, bool backward, int *pending, PerVectorReadFinish<T> *deferred,
+    PerVectorReadAdc<T> *deferred_adc) {
+  auto &iom = *(backward ? b_iom_ : f_iom_);
+  auto *original = iom.getOutBuffer();
+  iom.setOutBuffer(product);
+  fb_pass_->completePerVectorReadAttempt(output, iom, backward, pending, deferred, deferred_adc);
+  iom.setOutBuffer(original);
+}
+
+template <typename T> void RPUCudaPulsed<T>::endBatchedRead(bool backward) {
+  (backward ? b_iom_ : f_iom_)->releaseBuffer();
+}
+
 template <typename T>
 void RPUCudaPulsed<T>::forwardMatrix(
     const T *X_input, T *D_output, int m_batch, bool x_trans, bool d_trans, bool is_test) {

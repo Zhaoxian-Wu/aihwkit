@@ -2,7 +2,9 @@
  * Licensed under the MIT license. See LICENSE file in the project root for details.
  * Deterministic IO-manager regression driver, built by report/.../build_driver.py.
  */
+#include "forward_backward_pass.h"
 #include "io_manager.h"
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
 
@@ -130,10 +132,47 @@ static void checkLayouts() {
   std::cout << "PASS: four independent native input/output layouts\n";
 }
 
+static void checkOverlappingForwardBuffers() {
+  CudaContext context(0, false);
+  InputOutputManager<float> iom(&context, 2, 2);
+  ForwardBackwardPassIOManagedCuda<float> pass(&context, 2, 2);
+  IOMetaParameter<float> io;
+  enablePerVector(io, 0);
+  io.bound_management = BoundManagementType::Iterative;
+  io.noise_management = NoiseManagementType::AbsMax;
+  io.inp_res = io.out_res = io.out_noise = 0;
+  io.out_bound = 1;
+  const float inputs[] = {1, -1, 1, 1, 0, 0};
+  const float weights[] = {.75f, .25f, .75f, -.25f};
+  CudaArray<float> input(&context, 6, inputs), output(&context, 6);
+  CudaArray<float> weight_buffer(&context, 4, weights);
+  pass.forwardMatrixIterator(
+      weight_buffer.getData(), input.getDataConst(), 2, false, output.getData(), 2, false, 3,
+      1.0f, iom, io, false);
+  const auto expected = output.cpu();
+  check(expected == std::vector<float>({0, .5f, 1.5f, 0, 0, 0}), "wrong dense forward");
+
+  for (int input_offset : {0, 1}) {
+    CudaArray<float> storage(&context, 7);
+    auto *input_view = storage.getData() + input_offset;
+    auto *output_view = storage.getData() + 1 - input_offset;
+    CUDA_CALL(cudaMemcpyAsync(
+        input_view, inputs, sizeof(inputs), cudaMemcpyHostToDevice, context.getStream()));
+    pass.forwardMatrixIterator(
+        weight_buffer.getData(), static_cast<const float *>(input_view), 2, false, output_view, 2,
+        false, 3, 1.0f, iom, io, false);
+    const auto actual = storage.cpu();
+    check(std::equal(expected.begin(), expected.end(), actual.begin() + 1 - input_offset),
+          "overlapping output changed a subsequent BM attempt");
+  }
+  std::cout << "PASS: overlapping dense buffers preserve per-vector BM results\n";
+}
+
 int main() {
   try {
     run();
     checkLayouts();
+    checkOverlappingForwardBuffers();
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "AssertionError: " << error.what() << '\n';

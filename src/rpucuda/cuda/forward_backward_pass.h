@@ -192,6 +192,12 @@ public:
     // init IO
     DEBUG_OUT("in_size " << in_size << " batch " << m_batch);
     f_iom.initWithInput(X_input, f_io, in_size, m_batch, x_trans, alpha, is_test);
+    if constexpr (std::is_same<InputIteratorT, const T *>::value &&
+                  std::is_same<OutputIteratorT, T *>::value) {
+      if (f_io.bm_per_vector) {
+        f_iom.setPerVectorOutput(X_input, dev_weights, D_output);
+      }
+    }
 
     detail::BoundManagementRowReuse *row_reuse = nullptr;
     T *in_buffer = f_iom.getInBuffer();
@@ -259,6 +265,12 @@ public:
     }
 
     b_iom.initWithInput(D_input, b_io, in_size, m_batch, d_trans, alpha, /*is_test=*/false);
+    if constexpr (std::is_same<InputIteratorT, const T *>::value &&
+                  std::is_same<OutputIteratorT, T *>::value) {
+      if (b_io.bm_per_vector) {
+        b_iom.setPerVectorOutput(D_input, dev_weights, X_output);
+      }
+    }
     if (b_io.isPerfect() || b_io.bound_management == BoundManagementType::None) {
       // Preserve the single-pass kernels and direct output path when BM is disabled.
       b_iom.applyToInput(D_input);
@@ -286,6 +298,13 @@ public:
     }
     b_iom.releaseBuffer();
   }
+
+  void computePerVectorReadAttempt(
+      T *weights, T *output, InputOutputManager<T> &iom, bool backward, int *pending,
+      PerVectorReadFinish<T> *deferred = nullptr, PerVectorReadAdc<T> *deferred_adc = nullptr);
+  void completePerVectorReadAttempt(
+      T *output, InputOutputManager<T> &iom, bool backward, int *pending,
+      PerVectorReadFinish<T> *deferred, PerVectorReadAdc<T> *deferred_adc);
 
 protected:
   // WARNING: uses and overwrites inBuffer
@@ -355,6 +374,22 @@ private:
       const bool out_trans,
       const bool transposed);
 
+  bool applyOutputCalibration(
+      InputOutputManager<T> &iom,
+      const MVParameterCuda<T> &mv_pars,
+      const bool out_trans,
+      const bool transposed) {
+    const auto &io = iom.getIO();
+    if (io.hasNLCalibration()) {
+      applyOutputNonLinearity(iom, mv_pars, out_trans, transposed);
+    }
+    if (io.out_noise_std > (T)0.0) {
+      applyOutputNoiseOtoO(iom, mv_pars, out_trans, transposed);
+      return false;
+    }
+    return true;
+  }
+
   template <typename OutputIteratorT>
   inline bool finalizeOutput(
       OutputIteratorT out_values,
@@ -362,15 +397,8 @@ private:
       const MVParameterCuda<T> &mv_pars,
       const bool out_trans,
       const bool transposed) {
-    auto io = iom.getIO();
-    if (io.hasNLCalibration()) {
-      applyOutputNonLinearity(iom, mv_pars, out_trans, transposed);
-    }
-    if (io.out_noise_std > (T)0.0) {
-      applyOutputNoiseOtoO(iom, mv_pars, out_trans, transposed);
-      return iom.applyToOutput(out_values, out_trans, false);
-    }
-    return iom.applyToOutput(out_values, out_trans);
+    const bool with_out_noise = applyOutputCalibration(iom, mv_pars, out_trans, transposed);
+    return iom.applyToOutput(out_values, out_trans, with_out_noise);
   }
 
   void applyOutputNonLinearity(

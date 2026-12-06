@@ -11,9 +11,10 @@ import torch
 from torch.testing import assert_close
 
 from aihwkit.nn import AnalogConv2d
+from aihwkit.simulator import rpu_base
 from aihwkit.simulator.configs import SingleRPUConfig
 from aihwkit.simulator.configs.devices import ConstantStepDevice
-from aihwkit.simulator.parameters import AnalogMVType
+from aihwkit.simulator.parameters import AnalogMVType, IOParameters
 
 from .helpers.testcases import SKIP_CUDA_TESTS
 from .test_bound_management import BM, NM, _io, _managed_tile, _run
@@ -39,6 +40,11 @@ def _stats(tile, direction="backward"):
     }
 
 
+def test_per_vector_is_the_python_and_native_default():
+    assert IOParameters().bm_per_vector is True
+    assert rpu_base.devices.AnalogTileInputOutputParameter().bm_per_vector is True
+
+
 @pytest.mark.parametrize("trans", [False, True])
 @pytest.mark.parametrize(
     "nm", [NM.NONE, NM.ABS_MAX, NM.CONSTANT, NM.MAX, NM.AVERAGE_ABS_MAX, NM.ABS_MAX_NP_SUM]
@@ -51,7 +57,6 @@ def test_mixed_difficulty_and_batch_reuse(trans, nm, mv_type, direction):
     matrix[:, 0] = 0.75
     matrix[:, 1] = -0.5
     io = _io()
-    _enable(io)
     io.noise_management = nm
     io.mv_type = mv_type
     tile = _managed_tile(matrix, io, direction, "cuda", trans)
@@ -246,13 +251,18 @@ def test_forward_backward_share_retry_state(nm, trans, bm):
 
 
 @pytest.mark.parametrize("direction", ["forward", "backward"])
-def test_unsupported_adc_split_rejected_consistently(direction):
+def test_unsupported_adc_split_uses_the_existing_policy(direction):
     io = _io()
-    _enable(io)
     io.mv_type = AnalogMVType.POS_NEG_SEPARATE_DIGITAL_SUM
-    tile = _managed_tile(torch.full((8, 2), 0.5), io, direction, "cuda")
-    with pytest.raises(RuntimeError, match="Per-vector BM supports"):
-        _run(tile, torch.ones(3, 8), direction)
+    explicit_legacy = deepcopy(io)
+    explicit_legacy.bm_per_vector = False
+    matrix = torch.full((8, 2), 0.5)
+    selected = _managed_tile(matrix, io, direction, "cuda")
+    legacy = _managed_tile(matrix, explicit_legacy, direction, "cuda")
+    inputs = torch.ones(3, 8)
+    assert_close(_run(selected, inputs, direction), _run(legacy, inputs, direction), atol=0, rtol=0)
+    prefix = "f_iom" if direction == "forward" else "b_iom"
+    assert f"rpucuda.{prefix}.bm_gain" not in selected.tile.dump_extra()
 
 
 @pytest.mark.parametrize("forward_enabled", [False, True])

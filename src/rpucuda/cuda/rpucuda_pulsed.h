@@ -95,6 +95,29 @@ protected:
       bool d_trans = false) override;
 
 public:
+  // Dense, bias-free reads on independent tile contexts. Each tile keeps its own
+  // I/O buffers, weights, random states and retry history.
+  bool supportsBatchedRead(bool backward);
+  bool canShareBatchedInputWith(const RPUCudaPulsed<T> &other, bool backward) const;
+  const T *getBatchedReadAbsMax(bool backward) const;
+  void beginBatchedRead(
+      const T *input, int batch, bool backward, bool is_test, T *input_scratch, T *output_scratch,
+      const T *shared_abs_max = nullptr);
+  PerVectorReadPreparation<T> prepareBatchedReadAttempt(const T *input, bool backward);
+  void enqueueBatchedReadAttempt(
+      const T *input, T *output, bool backward, bool is_test, int *pending, T *shared_dac = nullptr,
+      PerVectorReadFinish<T> *deferred = nullptr, bool prepared = false,
+      T *product = nullptr, PerVectorReadAdc<T> *deferred_adc = nullptr);
+  bool supportsGroupedTileProduct(bool backward, int batch) const;
+  const T *getBatchedReadWeights(bool backward, bool is_test) const;
+  const T *stageBatchedReadDac(
+      const T *input, bool backward, bool prepared, T *dac, const T *shared_dac,
+      PerVectorReadDac<T> *deferred = nullptr);
+  void enqueueBatchedReadOutput(
+      T *product, T *output, bool backward, int *pending, PerVectorReadFinish<T> *deferred,
+      PerVectorReadAdc<T> *deferred_adc);
+  void endBatchedRead(bool backward);
+
   // indexed interface optimized
   void forwardIndexed(
       const T *X_input,
