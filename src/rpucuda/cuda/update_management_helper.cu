@@ -9,7 +9,12 @@
 
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <type_traits>
+
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
 
 #include "cuda_fp16_util.h"
 #include "cuda_math_util.h"
@@ -413,48 +418,57 @@ debugKernelTranslateTransFormatToBatchOrder64Format<half_t, false>(half_t *, int
 #endif
 } // namespace test_helper
 
-template <typename T>
+template <typename T, bool ComputePrefix>
 __global__ void kernelUMGetScaleAndKValues(
     T *scale_values,
     int *K_values,
-    T *x_amax_values,
-    T *d_amax_values,
+    const T *x_amax_values,
+    const T *d_amax_values,
     const int m_batch,
-    const bool ublm_in,
-    const T weight_granularity_in,
+    const bool ublm,
+    const T weight_granularity,
     const T lr_in,
-    const int Kmax_in,
-    const T um_reg_scale,
-    const T um_grad_scale) {
-  int tid = blockDim.x * blockIdx.x + threadIdx.x;
-  bool ublm = ublm_in;
-  T weight_granularity = weight_granularity_in;
-  T lr = fabs(lr_in);
-  int Kmax = Kmax_in;
+    const int Kmax,
+    const T um_grad_scale,
+    kagg_t *prefix) {
+  const int tid = blockDim.x * blockIdx.x + threadIdx.x;
+  const T lr = fabs(lr_in);
+  int K = 0;
 
   if (tid < m_batch) {
-    T x_val = x_amax_values[tid];
+    const T x_val = x_amax_values[tid];
     T d_val = d_amax_values[tid] * um_grad_scale;
-    T k_val = lr * x_val * d_val / weight_granularity;
+    const T k_val = lr * x_val * d_val / weight_granularity;
 
     if (k_val > (T)0.0) {
       if (k_val > (T)Kmax) {
         d_val *= (T)Kmax / k_val;
       }
       scale_values[tid] = sqrt(x_val / d_val);
-
       if (ublm) {
-        int K = ceil(k_val);
-        K_values[tid] = (K <= Kmax) ? K : Kmax;
+        K = ceil(k_val);
+        K = (K <= Kmax) ? K : Kmax;
       }
     } else {
-      // dummy: lr, x, or d is all zero
+      // Zero learning rate, input or error.
       scale_values[tid] = 1;
-      if (ublm) {
-        K_values[tid] = 1;
-      }
+      K = 1;
     }
-    // note:  K values are not set in case of ~ublm
+    if (ublm) {
+      K_values[tid] = K;
+    }
+  }
+
+  if constexpr (ComputePrefix) {
+    __shared__
+        typename RPU_CUB_NS_QUALIFIER BlockScan<kagg_t, RPU_THREADS_PER_BLOCK_UPDATE>::TempStorage
+            storage;
+    kagg_t sum;
+    RPU_CUB_NS_QUALIFIER BlockScan<kagg_t, RPU_THREADS_PER_BLOCK_UPDATE>(storage)
+        .InclusiveSum(static_cast<kagg_t>(K), sum);
+    if (tid < m_batch) {
+      prefix[tid + 1] = sum;
+    }
   }
 }
 
@@ -692,6 +706,82 @@ void UpdateManagementHelper<T>::translateTransToBatchOrder64(
   }
 }
 
+#if CUB_VERSION == 200802
+namespace {
+
+template <typename T> struct PairedMaxInput {
+  const T *x;
+  const T *d;
+  uint64_t x_elements;
+
+  __host__ __device__ T operator()(uint64_t index) const {
+    return index < x_elements ? x[index] : d[index - x_elements];
+  }
+};
+
+struct PairedMaxOffsets {
+  uint64_t batch;
+  uint64_t x_size;
+  uint64_t d_size;
+
+  __host__ __device__ uint64_t operator()(uint64_t segment) const {
+    if (segment < batch) {
+      return segment * x_size;
+    }
+    return batch * x_size + (segment - batch) * d_size;
+  }
+};
+
+template <typename T> struct PairedMaxOutput {
+  using value_type = T;
+  using reference = T &;
+  using pointer = T *;
+  using difference_type = ptrdiff_t;
+  using iterator_category = std::random_access_iterator_tag;
+
+  T *x;
+  T *d;
+  difference_type batch;
+  difference_type index = 0;
+
+  __host__ __device__ reference operator*() const {
+    return index < batch ? x[index] : d[index - batch];
+  }
+
+  __host__ __device__ PairedMaxOutput operator+(difference_type offset) const {
+    return {x, d, batch, index + offset};
+  }
+};
+
+} // namespace
+
+template <typename T>
+void UpdateManagementHelper<T>::computePairedAbsMax(const T *x, const T *d, int batch) {
+  using Counting = thrust::counting_iterator<uint64_t>;
+  using Input = thrust::transform_iterator<PairedMaxInput<T>, Counting, T, T>;
+  using Offsets = thrust::transform_iterator<PairedMaxOffsets, Counting, uint64_t, uint64_t>;
+  const PairedMaxOffsets spans{
+      static_cast<uint64_t>(batch), static_cast<uint64_t>(x_size_), static_cast<uint64_t>(d_size_)};
+  const Offsets offsets(Counting(0), spans);
+  const Input input(Counting(0), PairedMaxInput<T>{x, d, spans.batch * spans.x_size});
+  const PairedMaxOutput<T> output{x_maximizer_->getMaxValues(), d_maximizer_->getMaxValues(), batch};
+  auto stream = context_->getStream();
+  if (batch > paired_max_batch_capacity_) {
+    size_t bytes = 0;
+    CUDA_CALL(RPU_CUB_NS_QUALIFIER DeviceSegmentedReduce::Reduce(
+        nullptr, bytes, input, output, 2 * batch, offsets, offsets + 1,
+        CustomMaxAbs{}, (T)0.0, stream));
+    dev_paired_max_temp_storage_ = RPU::make_unique<CudaArray<char>>(context_, bytes);
+    paired_max_batch_capacity_ = batch;
+  }
+  size_t bytes = dev_paired_max_temp_storage_->getSize();
+  CUDA_CALL(RPU_CUB_NS_QUALIFIER DeviceSegmentedReduce::Reduce(
+      dev_paired_max_temp_storage_->getData(), bytes, input, output, 2 * batch, offsets,
+      offsets + 1, CustomMaxAbs{}, (T)0.0, stream));
+}
+
+#endif
+
 template <typename T>
 template <typename XInputIteratorT, typename DInputIteratorT>
 void UpdateManagementHelper<T>::computeKandScaleValues(
@@ -706,34 +796,66 @@ void UpdateManagementHelper<T>::computeKandScaleValues(
     const bool d_trans,
     const int Kmax,
     const T um_reg_scale,
-    const T um_grad_scale) {
+    const T um_grad_scale,
+    bool compute_prefix) {
 
   if ((!update_management) && (!update_bl_management)) {
     return;
   } else {
 
-    // get max values
-    x_maximizer_->compute(x_in, m_batch, x_trans);
-    d_maximizer_->compute(d_in, m_batch, d_trans);
+    bool paired_max = false;
+#if CUB_VERSION == 200802
+    if constexpr (std::is_same_v<T, float> &&
+                  std::is_convertible_v<XInputIteratorT, const T *> &&
+                  std::is_convertible_v<DInputIteratorT, const T *>) {
+      // CUB 2.8.2 processes these short segments as partial tiles with
+      // the same reduction order for both raw pointers and input iterators.
+      paired_max = compute_prefix && !x_trans && !d_trans && m_batch > 1 &&
+                   m_batch <= buffer_m_batch_ && m_batch <= RPU_THREADS_PER_BLOCK_UPDATE &&
+                   x_size_ <= 128 && d_size_ <= 128;
+      if (paired_max) {
+        computePairedAbsMax(x_in, d_in, m_batch);
+      }
+    }
+#endif
+    if (!paired_max) {
+      x_maximizer_->compute(x_in, m_batch, x_trans);
+      d_maximizer_->compute(d_in, m_batch, d_trans);
+    }
 
     // initilize if necessary
     if (buffer_m_batch_ < m_batch) {
       this->initializeBuffers(m_batch);
     }
 
-    // compute
-    int nblocks = context_->getNBlocks(m_batch, nthreads_);
-    kernelUMGetScaleAndKValues<<<nblocks, nthreads_, 0, context_->getStream()>>>(
-        dev_scale_values_->getData(), dev_K_values_->getData(), x_maximizer_->getMaxValues(),
-        d_maximizer_->getMaxValues(), m_batch, update_bl_management, weight_granularity, lr, Kmax,
-        um_reg_scale, um_grad_scale);
+    auto stream = context_->getStream();
+    auto *scale = dev_scale_values_->getData();
+    auto *K = dev_K_values_->getData();
+    const auto *x_max = x_maximizer_->getMaxValues();
+    const auto *d_max = d_maximizer_->getMaxValues();
+    // For a small update, all K values and their prefix sums fit in one block.
+    constexpr int block_size = RPU_THREADS_PER_BLOCK_UPDATE;
+    if (compute_prefix && update_bl_management && m_batch > 0 && m_batch <= block_size &&
+        Kmax > 0 && Kmax <= std::numeric_limits<int>::max() / m_batch) {
+      kernelUMGetScaleAndKValues<T, true><<<1, block_size, 0, stream>>>(
+          scale, K, x_max, d_max, m_batch, true, weight_granularity, lr, Kmax, um_grad_scale,
+          dev_Kc_values_->getData());
+      return;
+    }
+    const int blocks = context_->getNBlocks(m_batch, nthreads_);
+    kernelUMGetScaleAndKValues<T, false><<<blocks, nthreads_, 0, stream>>>(
+        scale, K, x_max, d_max, m_batch, update_bl_management, weight_granularity, lr, Kmax,
+        um_grad_scale, nullptr);
+    if (compute_prefix) {
+      computeKc(m_batch);
+    }
   }
 }
 
 #define RPU_UMH_ITER_TEMPLATE(NUM_T, XITERT, DITERT)                                               \
   template void UpdateManagementHelper<NUM_T>::computeKandScaleValues(                             \
       XITERT, DITERT, const NUM_T, const NUM_T, const bool, const bool, const int, const bool,     \
-      const bool, const int, const NUM_T, const NUM_T);
+      const bool, const int, const NUM_T, const NUM_T, bool);
 
 #define TRANSFLOAT(TRANS) TRANS, float
 

@@ -29,7 +29,8 @@ public:
       const bool d_trans,
       const int Kmax,
       const T um_reg_scale,
-      const T um_grad_scale);
+      const T um_grad_scale,
+      bool compute_prefix = false);
 
   void computeKcBlock(int m_batch);
   void computeKc(int m_batch);
@@ -74,6 +75,7 @@ public:
 
 private:
   void initializeBuffers(int m_batch);
+  void computePairedAbsMax(const T *x, const T *d, int batch);
 
   CudaContextPtr context_ = nullptr;
 
@@ -93,6 +95,8 @@ private:
   std::unique_ptr<CudaArray<kagg_t>> dev_Kc_block_aggregate_ = nullptr;
   std::unique_ptr<CudaArray<char>> dev_sumabsmax_temp_storage_ = nullptr;
   std::unique_ptr<CudaArray<T>> dev_sumabsmax_value_ = nullptr;
+  std::unique_ptr<CudaArray<char>> dev_paired_max_temp_storage_ = nullptr;
+  int paired_max_batch_capacity_ = 0;
 };
 
 namespace test_helper {
