@@ -22,17 +22,27 @@ _reading=False
 def state():return lib.sout_cached_parallel_state()
 def calls():return lib.sout_cached_parallel_calls()
 def _set(enabled):
- assert lib.sout_cached_parallel_config(8 if enabled else 0)==0
- assert state()==(8 if enabled else 0)
- assert lib.sout_cached_adjacent_native_enable(int(bool(enabled) and _adjacent_selected))==0 and adjacent_state()==int(bool(enabled) and _adjacent_selected)
+    partitions = 8 if enabled else 0
+    adjacent = int(bool(enabled) and _adjacent_selected)
+    if lib.sout_cached_parallel_config(partitions) != 0 or state() != partitions:
+        raise RuntimeError("Could not configure the cached classifier partitions")
+    if lib.sout_cached_adjacent_native_enable(adjacent) != 0 or adjacent_state() != adjacent:
+        raise RuntimeError("Could not configure the adjacent classifier")
 def set_enabled(enabled):
  assert threading.current_thread() is threading.main_thread() and not _reading
  _set(enabled)
 @contextmanager
 def controlled(enabled=True):
- global _reading
- assert threading.current_thread() is threading.main_thread() and not _reading and state()==0
- _reading=True;_set(enabled)
- try:yield
- finally:_set(False);_reading=False
+    global _reading
+    if threading.current_thread() is not threading.main_thread() or _reading or state() != 0:
+        raise RuntimeError("Classifier control requires the idle main thread")
+    _reading = True
+    try:
+        _set(enabled)
+        yield
+    finally:
+        try:
+            _set(False)
+        finally:
+            _reading = False
 assert state()==0 and calls()==0
