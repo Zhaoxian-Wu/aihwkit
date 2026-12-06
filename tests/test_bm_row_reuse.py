@@ -15,6 +15,46 @@ from .test_bound_management import NM, _io, _managed_tile
 
 
 @pytest.mark.skipif(SKIP_CUDA_TESTS, reason="CUDA unavailable")
+@pytest.mark.parametrize("width,offset", [(260, 0), (260, 1), (261, 0)])
+def test_wide_deterministic_dac_preserves_per_vector_retries(width: int, offset: int) -> None:
+    """Aligned DAC and scalar fallback agree when rows finish in different rounds."""
+    io = _io()
+    io.noise_management = NM.ABS_MAX
+    io.inp_res = 1 / 128
+    io.inp_asymmetry = 0.25
+    io.max_bm_res = 4.0
+    weights = torch.full((width, 8), 0.25)
+    weights[1::2, 1::2] *= -1
+    native = _managed_tile(weights, io, "forward", "cuda")
+    reference = _managed_tile(weights, io, "forward", "cuda", trans=True)
+    grouped = _managed_tile(weights, io, "forward", "cuda")
+
+    batch = 4096
+    inputs = torch.zeros(batch * width + offset, device=native.device)[offset:].view(batch, width)
+    inputs[:, 0] = 0.5
+    inputs[1::4, :16] = 0.5
+    inputs[2::4, :32] = 0.5
+    inputs[3::4] = 0.5
+    inputs[:, 1::2] *= -1
+    inputs[::3] *= 0.5
+
+    expected = reference.joint_forward(inputs.T.contiguous()).T.contiguous()
+    actual = native.joint_forward(inputs)
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+    key = "rpucuda.f_iom.bm_completion_round"
+    rounds = reference.tile.dump_extra()[key]
+    assert rounds[0] == 1 and rounds[0] < rounds[1] < rounds[2] < rounds[3]
+    assert native.tile.dump_extra()[key] == rounds
+
+    outputs = native.tile.read_many(
+        [native.tile, grouped.tile], [inputs, inputs], batch_adc=True, wide_io=True
+    )
+    for output, tile in zip(outputs, (native, grouped)):
+        assert torch.equal(output.view(torch.int32), expected.view(torch.int32))
+        assert tile.tile.dump_extra()[key] == rounds
+
+
+@pytest.mark.skipif(SKIP_CUDA_TESTS, reason="CUDA unavailable")
 @pytest.mark.parametrize(
     "retry", ["sparse", "staggered", "dense", "unchanged", "zero_result", "off_grid"]
 )
@@ -26,7 +66,8 @@ def test_forward_bm_row_reuse_preserves_retry_results(retry: str) -> None:
     io.max_bm_res = 4.0
     io.out_bound = 16.0
 
-    batch, features, width = 4096, 255, 32901
+    batch, width = 4096, 32901
+    features = 256 if retry == "staggered" else 255
     weight_codes = 128 + (3 * torch.arange(features)[:, None] + torch.arange(width)) % 31
     weights = weight_codes.to(torch.float32) / 256
     weights[::4] *= -1

@@ -432,6 +432,62 @@ void preparePerVectorReadGroup(
 
 /*********************************************************************************/
 /* Input management with bound management*/
+constexpr size_t dac_vector_width = 4;
+
+__host__ __device__ bool canVectorizeDac(const PerVectorReadDac<float> &dac) {
+  const size_t elements = static_cast<size_t>(dac.width) * dac.batch;
+  const size_t threads = static_cast<size_t>(dac.blocks) * dac.threads;
+  return !dac.transposed && !dac.stochastic_rounding && dac.noise == 0.0f &&
+         dac.width % dac_vector_width == 0 && elements / dac_vector_width >= threads &&
+         reinterpret_cast<uintptr_t>(dac.input) % alignof(float4) == 0 &&
+         reinterpret_cast<uintptr_t>(dac.output) % alignof(float4) == 0;
+}
+
+__device__ void inputBoundManagementVector4(const PerVectorReadDac<float> &dac) {
+  using T = float;
+  const size_t groups_per_row = dac.width / dac_vector_width;
+  const size_t groups = groups_per_row * dac.batch;
+  const size_t tid = static_cast<size_t>(dac.threads) * blockIdx.x + threadIdx.x;
+  const size_t stride = static_cast<size_t>(dac.threads) * dac.blocks;
+  const size_t row_step = stride / groups_per_row;
+  const size_t column_step = stride % groups_per_row;
+  size_t row = tid / groups_per_row;
+  size_t column = tid % groups_per_row;
+  const T bu = dac.upper, bl = dac.lower, res = dac.resolution, asymmetry = dac.asymmetry;
+  const auto *input = reinterpret_cast<const float4 *>(dac.input);
+  auto *output = reinterpret_cast<float4 *>(dac.output);
+  for (size_t idx = tid; idx < groups; idx += stride) {
+    if (dac.completed[row] != 0) {
+      // A completed row contributes zeros to a full product on later attempts.
+      output[idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    } else {
+      const T scale = dac.scale[row];
+      const float4 packed = input[idx];
+      T values[dac_vector_width] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+      for (int lane = 0; lane < dac_vector_width; ++lane) {
+        T value = values[lane];
+        APPLY_INPUT_NOISE_MANAGMENT(scale);
+        DISCRETIZE_VALUE;
+        BOUND_CHECK;
+        APPLY_ASYMMETRY;
+        values[lane] = value;
+      }
+      output[idx] = make_float4(values[0], values[1], values[2], values[3]);
+    }
+    row += row_step;
+    column += column_step;
+    if (column >= groups_per_row) {
+      column -= groups_per_row;
+      ++row;
+    }
+  }
+}
+
+__global__ void kernelInputBoundManagementVector4(PerVectorReadDac<float> dac) {
+  inputBoundManagementVector4(dac);
+}
+
 template <typename T, typename InputIteratorT>
 __device__ void inputBoundManagementBatch(
     T *output,
@@ -503,10 +559,15 @@ __global__ void kernelInputBoundManagementBatch(
 }
 
 template <typename T>
-__global__ void kernelGroupPerVectorDac(PerVectorReadDacGroup<T> group) {
-  const auto &tile = group.tiles[blockIdx.y];
+__device__ void applyPerVectorDacTile(const PerVectorReadDac<T> &tile) {
   if (blockIdx.x >= tile.blocks) {
     return;
+  }
+  if constexpr (std::is_same_v<T, float>) {
+    if (canVectorizeDac(tile)) {
+      inputBoundManagementVector4(tile);
+      return;
+    }
   }
   inputBoundManagementBatch(
       tile.output, tile.input, tile.width, tile.batch, tile.transposed, tile.scale, tile.lower,
@@ -514,6 +575,11 @@ __global__ void kernelGroupPerVectorDac(PerVectorReadDacGroup<T> group) {
       tile.rng, tile.completed,
       static_cast<size_t>(tile.threads) * blockIdx.x + threadIdx.x,
       static_cast<size_t>(tile.threads) * tile.blocks);
+}
+
+template <typename T>
+__global__ void kernelGroupPerVectorDac(PerVectorReadDacGroup<T> group) {
+  applyPerVectorDacTile(group.tiles[blockIdx.y]);
 }
 
 template <typename T>
@@ -1056,8 +1122,15 @@ PerVectorReadDac<T> InputOutputManager<T>::perVectorDac() {
 template <typename T>
 template <typename InputIteratorT>
 void InputOutputManager<T>::applyPerVectorDac(InputIteratorT dev_input, bool skip_dac) {
-  const auto dac = perVectorDac();
+  auto dac = perVectorDac();
   if (!skip_dac) {
+    if constexpr (std::is_same_v<T, float> && std::is_same_v<InputIteratorT, const float *>) {
+      dac.input = dev_input;
+      if (canVectorizeDac(dac)) {
+        kernelInputBoundManagementVector4<<<dac.blocks, dac.threads, 0, context_->getStream()>>>(dac);
+        return;
+      }
+    }
     kernelInputBoundManagementBatch<<<dac.blocks, dac.threads, 0, context_->getStream()>>>(
         dac.output, dev_input, dac.width, dac.batch, dac.transposed, dac.scale, dac.lower,
         dac.upper, dac.resolution, dac.stochastic_rounding, dac.noise, dac.asymmetry,
@@ -1556,16 +1629,7 @@ namespace RPU {
 namespace {
 
 __global__ void kernelWideDac(WideDacGroup group) {
-  const auto &tile = group.tiles[blockIdx.y];
-  if (blockIdx.x >= tile.blocks) {
-    return;
-  }
-  inputBoundManagementBatch(
-      tile.output, tile.input, tile.width, tile.batch, tile.transposed, tile.scale, tile.lower,
-      tile.upper, tile.resolution, tile.stochastic_rounding, tile.noise, tile.asymmetry,
-      tile.rng, tile.completed,
-      static_cast<size_t>(tile.threads) * blockIdx.x + threadIdx.x,
-      static_cast<size_t>(tile.threads) * tile.blocks);
+  applyPerVectorDacTile(group.tiles[blockIdx.y]);
 }
 
 __global__ void kernelWideAdc(WideAdcGroup group) {
