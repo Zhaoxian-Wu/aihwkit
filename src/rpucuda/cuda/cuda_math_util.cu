@@ -1038,7 +1038,7 @@ __global__ void kernelElemResetSatMsk(
     const T *reset_bias,
     const T reset_std_in,
     const param_t *dev_4params,
-    curandState_t *random_states) {
+    CudaRandomState *random_states) {
 
   const size_t tid = static_cast<size_t>(blockDim.x) * static_cast<size_t>(blockIdx.x) +
                      static_cast<size_t>(threadIdx.x);
@@ -1049,7 +1049,7 @@ __global__ void kernelElemResetSatMsk(
   bool with_bias = reset_bias != nullptr;
 
   if (reset_std) {
-    local_state = random_states[tid];
+    local_state = random_states[tid].load();
   }
 
   for (size_t idx = tid; idx < size; idx += total_threads) {
@@ -1072,7 +1072,7 @@ __global__ void kernelElemResetSatMsk(
     }
   }
   if (reset_std) {
-    random_states[tid] = local_state;
+    random_states[tid].store(local_state);
   }
 }
 #undef RESET_TOLERANCE
@@ -1202,7 +1202,7 @@ __global__ void kernelAddFlickerNoiseWreset(
     T reset_H_in,
     T wreset_tol_in,
     uint64_t *flicker_states,
-    curandState *rnd_states) {
+    CudaRandomState *rnd_states) {
   size_t tid = static_cast<size_t>(blockDim.x) * static_cast<size_t>(blockIdx.x) +
                static_cast<size_t>(threadIdx.x);
   T alpha = alpha_in;
@@ -1217,7 +1217,7 @@ __global__ void kernelAddFlickerNoiseWreset(
 
   if (tid < size) {
     uint64_t flicker_state = flicker_states[tid];
-    curandState local_state = rnd_states[tid];
+    curandState local_state = rnd_states[tid].load();
     T value = W[tid];
     bool wreset = false;
 
@@ -1253,7 +1253,7 @@ __global__ void kernelAddFlickerNoiseWreset(
         prob1 = (T)1.0 - exp(-reset_H * alpha_k); // prob1 not used if reset_H==0
       }
     }
-    rnd_states[tid] = local_state;
+    rnd_states[tid].store(local_state);
     flicker_states[tid] = flicker_state;
 
     // update the weight
@@ -1282,7 +1282,7 @@ void elemaddpinknoise(
     const T flicker_h, // reset time constant . zero for reset all
     const T flicker_wreset_tol,
     uint64_t *flicker_states,
-    curandState *rnd_states) {
+    CudaRandomState *rnd_states) {
   int nthreads = context->getNThreads();
   int nblocks = context->getNBlocks(size, nthreads);
 
@@ -1307,7 +1307,7 @@ template void elemaddpinknoise<float>(
     const float,
     const float,
     uint64_t *,
-    curandState *);
+    CudaRandomState *);
 #ifdef RPU_USE_DOUBLE
 template void elemaddpinknoise<double>(
     const CudaContextPtr,
@@ -1321,7 +1321,7 @@ template void elemaddpinknoise<double>(
     const double,
     const double,
     uint64_t *,
-    curandState *);
+    CudaRandomState *);
 #endif
 #ifdef RPU_DEFINE_CUDA_HALF_ARRAY
 template void elemaddpinknoise<half_t>(
@@ -1336,7 +1336,7 @@ template void elemaddpinknoise<half_t>(
     const half_t,
     const half_t,
     uint64_t *,
-    curandState *);
+    CudaRandomState *);
 #endif
 
 // w = max(min(w,|a|),-|a|)

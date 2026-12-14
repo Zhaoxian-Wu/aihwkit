@@ -21,7 +21,7 @@
 #include "cuda_runtime.h"
 #include <cuda_runtime_api.h>
 #include <curand.h>
-#include <curand_kernel.h>
+#include "cuda_random_state.h"
 
 #define RPU_BUFFER_IN 0
 #define RPU_BUFFER_OUT 1
@@ -391,7 +391,7 @@ public:
   inline cudaEvent_t getEvent() const { return event_; };
   inline bool hasRandomGenerator() const { return rng_created_; };
 
-  curandState_t *getRandomStates(size_t size = 0);
+  CudaRandomState *getRandomStates(size_t size = 0);
 
 private:
   int gpu_id_ = 0;
@@ -408,8 +408,8 @@ private:
   cudaEvent_t event_ = nullptr;
   cudaDeviceProp *prop_ = nullptr;
 
-  std::vector<std::unique_ptr<CudaArray<curandState_t>>> shared_random_states_ = {};
-  std::vector<std::unique_ptr<CudaArray<curandState_t>>> random_states_ = {};
+  std::vector<std::unique_ptr<CudaArray<CudaRandomState>>> shared_random_states_ = {};
+  std::vector<std::unique_ptr<CudaArray<CudaRandomState>>> random_states_ = {};
   std::vector<std::vector<CudaBuffer<float>>> shared_float_buffer_ = {};
   std::vector<std::vector<CudaBuffer<float>>> float_buffer_ = {};
 #ifdef RPU_USE_DOUBLE
@@ -498,10 +498,10 @@ private:
 /****************************************************/
 void resetCuda(int gpu_id = -1);
 
-void curandSetup(CudaArray<curandState_t> &, unsigned long long rseed = 0, bool same_seed = false);
+void curandSetup(CudaArray<CudaRandomState> &, unsigned long long rseed = 0, bool same_seed = false);
 void curandSetup(
     CudaContextPtr c,
-    std::unique_ptr<CudaArray<curandState_t>> &dev_states,
+    std::unique_ptr<CudaArray<CudaRandomState>> &dev_states,
     size_t n,
     unsigned long long rseed = 0,
     bool same_seed = false);

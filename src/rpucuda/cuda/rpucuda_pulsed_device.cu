@@ -505,7 +505,7 @@ void PulsedRPUDeviceCuda<T>::runUpdateKernel(
     const BitLineMaker<T> *blm,
     const PulsedUpdateMetaParameter<T> &up,
     const T lr,
-    curandState_t *dev_states,
+    CudaRandomState *dev_states,
     int one_sided,
     uint32_t *x_counts_chunk,
     uint32_t *d_counts_chunk,
@@ -530,7 +530,7 @@ void PulsedRPUDeviceCuda<T>::runUpdateKernel(
 
 template <typename T>
 void PulsedRPUDeviceCuda<T>::doInfiniteGranularityUpdate(
-    T *dev_weights, const T *grad_matrix, curandState_t *dev_states) {
+    T *dev_weights, const T *grad_matrix, CudaRandomState *dev_states) {
   UNUSED(dev_weights);
   UNUSED(grad_matrix);
   UNUSED(dev_states);

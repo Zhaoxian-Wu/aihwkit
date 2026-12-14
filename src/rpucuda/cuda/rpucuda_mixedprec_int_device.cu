@@ -121,11 +121,11 @@ __global__ void kernelQuantizeIntStocRound(
     const int size,
     const int n_bins,
     const T *nm_value,
-    curandState *random_states) {
+    CudaRandomState *random_states) {
   // Note: zero will always be included. A bin will essentially be added if n_bin is an even number
 
   unsigned int tid = blockDim.x * blockIdx.x + threadIdx.x;
-  curandState local_state = random_states[tid];
+  curandState local_state = random_states[tid].load();
 
   RPU_CUDA_1D_KERNEL_LOOP(idx, size) {
     T stoch_value = curand_uniform(&local_state);
@@ -138,7 +138,7 @@ __global__ void kernelQuantizeIntStocRound(
     T xq = RPU_ROUNDFUN(x / width + stoch_value - (T)0.5);
     quantized_values[idx] = MAX(MIN(xq, (T)max), -(T)max);
   }
-  random_states[tid] = local_state;
+  random_states[tid].store(local_state);
 }
 
 template <typename T>

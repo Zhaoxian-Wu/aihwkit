@@ -85,7 +85,7 @@ public:
   virtual bool containsInfiniteGranularityDevice() const { return hasInfiniteGranularityUpdate(); };
   virtual void initUpdateCycle(int m_batch) { UNUSED(m_batch); };
   virtual void doInfiniteGranularityUpdate(
-      T *dev_weights, const T *grad_matrix, curandState_t *dev_states) {
+      T *dev_weights, const T *grad_matrix, CudaRandomState *dev_states) {
     RPU_FATAL("Infinite granularity update not available for this device!");
   };
   void doDirectUpdate(
@@ -116,7 +116,7 @@ public:
       const BitLineMaker<T> *blm,
       const PulsedUpdateMetaParameter<T> &up,
       const T lr,
-      curandState_t *dev_states,
+      CudaRandomState *dev_states,
       int one_sided = 0,
       uint32_t *x_counts_chunk = nullptr,
       uint32_t *d_counts_chunk = nullptr,
@@ -197,7 +197,7 @@ public:
   virtual void resetAt(T *dev_weights, const char *dev_non_zero_msk);
   void applyWeightUpdate(T *dev_weights, T *dw_and_current_weight_out) override;
   void doInfiniteGranularityUpdate(
-      T *dev_weights, const T *grad_matrix, curandState_t *dev_states) override;
+      T *dev_weights, const T *grad_matrix, CudaRandomState *dev_states) override;
   void
   populateFrom(const AbstractRPUDevice<T> &rpu_device) override; // need to be called by derived
   void setDeviceParameterFrom(const AbstractRPUDevice<T> &rpu_device, T *dev_weights) override;
@@ -216,7 +216,7 @@ public:
       const BitLineMaker<T> *blm,
       const PulsedUpdateMetaParameter<T> &up,
       const T lr,
-      curandState_t *dev_states,
+      CudaRandomState *dev_states,
       int one_sided = 0,
       uint32_t *x_counts_chunk = nullptr,
       uint32_t *d_counts_chunk = nullptr,

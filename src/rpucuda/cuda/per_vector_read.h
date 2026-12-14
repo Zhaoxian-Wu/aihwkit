@@ -7,7 +7,7 @@
 #pragma once
 
 #include <cuda_runtime_api.h>
-#include <curand_kernel.h>
+#include "cuda_random_state.h"
 
 namespace RPU {
 constexpr int per_vector_read_group_limit = 32;
@@ -40,7 +40,7 @@ template <typename T> struct PerVectorReadDac {
   T *output;
   const T *input;
   const T *scale;
-  curandState *rng;
+  CudaRandomState *rng;
   const int *completed;
   int width;
   int batch;
@@ -76,7 +76,7 @@ template <typename T> struct PerVectorReadAdc {
   T *product;
   const T *scale;
   int *clipped;
-  curandState *rng;
+  CudaRandomState *rng;
   const int *completed;
   int width;
   int batch;

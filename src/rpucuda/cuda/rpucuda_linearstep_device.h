@@ -69,7 +69,7 @@ public:
     return getPar().usesPersistentWeight() ? this->dev_persistent_weights_->getData() : nullptr;
   };
   void doInfiniteGranularityUpdate(
-      T *dev_weights, const T *grad_matrix, curandState_t *dev_states) override;
+      T *dev_weights, const T *grad_matrix, CudaRandomState *dev_states) override;
   T getWeightGranularityNoise() const override {
     // need to make sure that random states are enabled
     return getPar().usesPersistentWeight()

@@ -76,7 +76,7 @@ public:
   }
 
   void doInfiniteGranularityUpdate(
-      T *dev_weights, const T *grad_matrix, curandState_t *dev_states) override;
+      T *dev_weights, const T *grad_matrix, CudaRandomState *dev_states) override;
 
 private:
   std::unique_ptr<CudaArray<param_t>> dev_gamma_ = nullptr;

@@ -630,7 +630,7 @@ void ChoppedTransferRPUDeviceCuda<T>::runUpdateKernel(
     const BitLineMaker<T> *blm,
     const PulsedUpdateMetaParameter<T> &up,
     const T lr,
-    curandState_t *dev_states,
+    CudaRandomState *dev_states,
     int one_sided,
     uint32_t *x_counts_chunk,
     uint32_t *d_counts_chunk,

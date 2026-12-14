@@ -343,7 +343,7 @@ __global__ void kernelUpdateWFunctor(
     T *global_params,
     int nK32in,
     T dw_min_std,
-    curandState *random_states) {
+    CudaRandomState *random_states) {
   // call with <<< d_size*x_size/NUM_THREADS_PER_BLOCK,NUM_THREADS_PER_BLOCK>>>
 
   // W in col major, that is first d_ then x_
@@ -366,7 +366,7 @@ __global__ void kernelUpdateWFunctor(
   bool mixed = false;
 
   if (dw_min_std > (T)0.0 && tid < sz) {
-    local_state = random_states[tid];
+    local_state = random_states[tid].load();
   }
 
   for (int i_stride = 0; i_stride < sz; i_stride += total_threads) {
@@ -395,7 +395,7 @@ __global__ void kernelUpdateWFunctor(
     }
   }
   if (dw_min_std > (T)0.0 && tid < sz) {
-    random_states[tid] = local_state;
+    random_states[tid].store(local_state);
   }
 }
 
@@ -475,7 +475,7 @@ __global__ void kernelUpdateWBatchSum(
     int nK32_in,
     int m_batch_in,
     const T dw_min_std,
-    curandState *random_states,
+    CudaRandomState *random_states,
     kagg_t *Kn = nullptr) {
   int m_batch = m_batch_in;
   if (Kn != nullptr) {
@@ -487,7 +487,7 @@ __global__ void kernelUpdateWBatchSum(
   curandState local_state;
   const T noise_std_dw = dw_min_std;
   if (noise_std_dw > (T)0.0)
-    local_state = random_states[tid];
+    local_state = random_states[tid].load();
 
   const int xsz = x_size;
   const int dsz = d_size;
@@ -542,7 +542,7 @@ __global__ void kernelUpdateWBatchSum(
     }
   }
   if (noise_std_dw > (T)0.0)
-    random_states[tid] = local_state;
+    random_states[tid].store(local_state);
 }
 
 template <typename T, int one_sided, typename count_t, bool x_trans, bool d_trans>
@@ -556,7 +556,7 @@ __global__ void kernelUpdateWBatchSumBoundCheck(
     int nK32_in,
     int m_batch_in,
     const T dw_min_std,
-    curandState *random_states,
+    CudaRandomState *random_states,
     kagg_t *Kn = nullptr) {
   int m_batch = m_batch_in;
   if (Kn != nullptr) {
@@ -568,7 +568,7 @@ __global__ void kernelUpdateWBatchSumBoundCheck(
   curandState local_state;
   const T noise_std_dw = dw_min_std;
   if (noise_std_dw > (T)0.0)
-    local_state = random_states[tid];
+    local_state = random_states[tid].load();
 
   const int xsz = x_size;
   const int dsz = d_size;
@@ -623,7 +623,7 @@ __global__ void kernelUpdateWBatchSumBoundCheck(
     }
   }
   if (noise_std_dw > (T)0.0)
-    random_states[tid] = local_state;
+    random_states[tid].store(local_state);
 }
 
 template <
@@ -648,7 +648,7 @@ __global__ void kernelUpdateWBatchFunctor(
     int nK32_in,
     int m_batch_in,
     const T dw_min_std,
-    curandState *random_states,
+    CudaRandomState *random_states,
     kagg_t *Kn = nullptr) {
 
   int m_batch = m_batch_in;
@@ -661,7 +661,7 @@ __global__ void kernelUpdateWBatchFunctor(
   curandState local_state;
   const T noise_std_dw = dw_min_std;
   if (noise_std_dw > (T)0.0)
-    local_state = random_states[tid];
+    local_state = random_states[tid].load();
 
   const int xsz = x_size;
   const int dsz = d_size;
@@ -718,7 +718,7 @@ __global__ void kernelUpdateWBatchFunctor(
     }
   }
   if (noise_std_dw > (T)0.0)
-    random_states[tid] = local_state;
+    random_states[tid].store(local_state);
 }
 
 /*********************************************************************************/
@@ -750,7 +750,7 @@ __global__ void kernelUpdateWBatchFunctor(
   bool noiseif = NOISEIF;                                                                          \
   const int tid = blockDim.x * blockIdx.x + threadIdx.x;                                           \
   if (noiseif) {                                                                                   \
-    local_state = random_states[tid];                                                              \
+    local_state = random_states[tid].load();                                                       \
   }                                                                                                \
   const int load_x_offset = nK32 * x_block_size;                                                   \
   const int n_block_threads = blockDim.x * gridDim.x;                                              \
@@ -777,7 +777,7 @@ __global__ void kernelUpdateWBatchFunctor(
                                                                                                    \
       if (x_block_start >= xsz) {                                                                  \
         if ((i_tid_stride > 0) && noiseif)                                                         \
-          random_states[tid] = local_state;                                                        \
+          random_states[tid].store(local_state);                                                   \
         return;                                                                                    \
       }                                                                                            \
     }                                                                                              \
@@ -856,7 +856,7 @@ __global__ void kernelUpdateWBatchFunctor(
   }                                                                                                \
                                                                                                    \
   if (noiseif) {                                                                                   \
-    random_states[tid] = local_state;                                                              \
+    random_states[tid].store(local_state);                                                         \
   }
 
 /*********************************************************************************/
@@ -873,7 +873,7 @@ __global__ void kernelUpdateWBatchSharedSum(
     int m_batch_in,
     int batch_stride_in,
     const T dw_min_std,
-    curandState *random_states,
+    CudaRandomState *random_states,
     kagg_t *Kn = nullptr) {
 
   // -- params expected in the following order:  (min_bound, scale_down, max_bound, scale_up )
@@ -951,7 +951,7 @@ __global__ void kernelUpdateWBatchSharedSumBoundCheck(
     int m_batch_in,
     int batch_stride_in,
     const T dw_min_std,
-    curandState *random_states,
+    CudaRandomState *random_states,
     kagg_t *Kn = nullptr) {
 
   // -- same as kernelUpdateWBatchShared but with additional bound check
@@ -1039,7 +1039,7 @@ __global__ void kernelUpdateWBatchSharedFunctor(
     int m_batch_in,
     int batch_stride_in,
     const T dw_min_std,
-    curandState *random_states,
+    CudaRandomState *random_states,
     kagg_t *Kn = nullptr) {
   // -- same as kernelUpdateWBatchShared but with simple loop.
   // -- Functor needs to be specified
@@ -1352,7 +1352,7 @@ __global__ void kernelUpdateWBatchSharedWeightOutputFunctor(
     chop_t *d_chopper_out, // CANNOT be in-place with d_chopper_in!
     float *x_switching_probs,
     float *d_switching_probs,
-    curandState *random_states,
+    CudaRandomState *random_states,
     uint32_t *weight_output_signals = nullptr, // only needed for Bo64
     int org_m_batch = 0,                       // only needed for Bo64
     kagg_t *Kn = nullptr                       // only needed for Bo64

@@ -56,7 +56,7 @@ public:
       bool out_trans,
       const PulsedUpdateMetaParameter<T> &up) override;
   void doInfiniteGranularityUpdate(
-      T *dev_weights, const T *grad_matrix, curandState_t *dev_states) override;
+      T *dev_weights, const T *grad_matrix, CudaRandomState *dev_states) override;
 };
 
 } // namespace RPU

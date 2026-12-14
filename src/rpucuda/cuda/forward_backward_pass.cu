@@ -152,7 +152,7 @@ __global__ void kernelFusedTileProductAdc128(
 #pragma unroll
         for (int c = 0; c < per_thread; ++c) {
           const int col = output_start + local_col + 16 * c;
-          states[r][c] = adc.rng[row * width + col];
+          states[r][c] = adc.rng[row * width + col].load();
         }
       }
     }
@@ -197,7 +197,7 @@ __global__ void kernelFusedTileProductAdc128(
 #pragma unroll
         for (int c = 0; c < per_thread; ++c) {
           const int col = output_start + local_col + 16 * c;
-          adc.rng[row * width + col] = states[r][c];
+          adc.rng[row * width + col].store(states[r][c]);
         }
       }
     }
@@ -213,7 +213,7 @@ __global__ void kernelOutputWeightNoise(
     const int size,
     const T *x_norm_value,
     const T w_noise_std,
-    curandState *random_states) {
+    CudaRandomState *random_states) {
   T noise_std = (*x_norm_value) * w_noise_std;
   int tid = blockDim.x * blockIdx.x + threadIdx.x;
   curandState local_state;
@@ -221,7 +221,7 @@ __global__ void kernelOutputWeightNoise(
   int total_states = MIN(size, total_threads);
 
   if (tid < total_states) {
-    local_state = random_states[tid];
+    local_state = random_states[tid].load();
   }
   for (int idx = tid; idx < size; idx += total_threads) {
     T value = input[idx];
@@ -230,7 +230,7 @@ __global__ void kernelOutputWeightNoise(
     output[idx] = value;
   }
   if (tid < total_states) {
-    random_states[tid] = local_state;
+    random_states[tid].store(local_state);
   }
 }
 
@@ -243,7 +243,7 @@ __global__ void kernelOutputWeightNoiseBatch(
     const size_t m_batch,
     const bool trans, // true if batch is the first dimension
     const T *noise_var_values,
-    curandState *random_states) {
+    CudaRandomState *random_states) {
   applyBatchedWeightReadNoise(
       output, input, size, m_batch, trans, noise_var_values, random_states,
       static_cast<size_t>(blockDim.x) * blockIdx.x + threadIdx.x,
@@ -256,7 +256,7 @@ __global__ void kernelElemSqrtAddNoiseBatch(
     const T *input,
     const T *noise_var_values,
     const size_t total_size,
-    curandState *random_states) {
+    CudaRandomState *random_states) {
   size_t tid = static_cast<size_t>(blockDim.x) * static_cast<size_t>(blockIdx.x) +
                static_cast<size_t>(threadIdx.x);
   T stoch_value;
@@ -265,7 +265,7 @@ __global__ void kernelElemSqrtAddNoiseBatch(
       static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
   size_t total_states = MIN(total_size, total_threads);
   if (tid < total_states) {
-    local_state = random_states[tid];
+    local_state = random_states[tid].load();
   }
   for (size_t idx = tid; idx < total_size; idx += total_threads) {
     T value = input[idx];
@@ -275,7 +275,7 @@ __global__ void kernelElemSqrtAddNoiseBatch(
     output[idx] = value;
   }
   if (tid < total_states) {
-    random_states[tid] = local_state;
+    random_states[tid].store(local_state);
   }
 }
 
@@ -591,7 +591,7 @@ __global__ void kernelOutputNoiseOtoOBatch(
     const bool trans, // true if batch is the first dimension
     const size_t m_batch,
     const T *out_noise_values,
-    curandState *random_states) {
+    CudaRandomState *random_states) {
   const size_t tid = static_cast<size_t>(blockDim.x) * static_cast<size_t>(blockIdx.x) +
                      static_cast<size_t>(threadIdx.x);
   T stoch_value;
@@ -601,7 +601,7 @@ __global__ void kernelOutputNoiseOtoOBatch(
   const size_t total_size = m_batch * out_size;
   size_t total_states = MIN(total_size, total_threads);
   if (tid < total_states) {
-    local_state = random_states[tid];
+    local_state = random_states[tid].load();
   }
   for (size_t idx = tid; idx < total_size; idx += total_threads) {
     T value = output[idx];
@@ -612,7 +612,7 @@ __global__ void kernelOutputNoiseOtoOBatch(
     output[idx] = value;
   }
   if (tid < total_states) {
-    random_states[tid] = local_state;
+    random_states[tid].store(local_state);
   }
 }
 

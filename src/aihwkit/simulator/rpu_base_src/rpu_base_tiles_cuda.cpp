@@ -258,7 +258,7 @@ std::vector<torch::Tensor> readTiles(
   const int64_t first_batch = first_input.dim() > 0 && first_input.size(-1) == fused_width
       ? first_input.numel() / fused_width : 0;
   const int64_t rows_per_chunk = first_batch / fused_chunks;
-  const int fused_batch = rows_per_chunk == 2048 || rows_per_chunk == 8192
+  const int fused_batch = rows_per_chunk == 1024 || rows_per_chunk == 2048 || rows_per_chunk == 8192
       ? static_cast<int>(rows_per_chunk) : 0;
   int fused_blocks = 0;
   bool fused_read64 = fuse_gemm_adc && wide_io && batch_prepare && can_group && !has_coordinates &&
@@ -272,7 +272,7 @@ std::vector<torch::Tensor> readTiles(
         fused_batch * fused_width / RPU::fused_backward_read_threads,
         sm_count * (threads_per_block / RPU::fused_backward_read_threads));
     const bool supported_geometry = (properties->major == 10 && properties->minor == 3) ||
-        (fused_batch == 8192 && properties->major == 12 && properties->minor == 0);
+        (fused_batch != 2048 && properties->major == 12 && properties->minor == 0);
     fused_read64 = supported_geometry &&
         fused_batch * fused_width <= RPU::fused_backward_read_max_passes *
             fused_blocks * RPU::fused_backward_read_threads;
@@ -841,8 +841,9 @@ void readTilesInto(
   }
 
   const std::vector<torch::Tensor> no_mapping;
-  if (backward && fuse_gemm_adc && !mapping.empty() && row_chunk == 8192 && rows > row_chunk &&
-      rows % row_chunk == 0 && rows <= std::numeric_limits<int>::max()) {
+  if (backward && fuse_gemm_adc && !mapping.empty() &&
+      (row_chunk == 1024 || row_chunk == 8192) && rows > row_chunk && rows % row_chunk == 0 &&
+      rows <= std::numeric_limits<int>::max()) {
     const auto partials = readTiles<T, T_RPU>(
         tiles, inputs, true, is_test, true, true, true, mapping, true, true, false, true, true, {},
         false, static_cast<int>(rows / row_chunk));

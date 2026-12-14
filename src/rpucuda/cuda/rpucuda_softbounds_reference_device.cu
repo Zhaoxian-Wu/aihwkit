@@ -226,7 +226,7 @@ __device__ __forceinline__ void igStoreWeight(
     T *weights,
     T *persistent_weights,
     const T *write_noise_std,
-    curandState_t *random_states,
+    CudaRandomState *random_states,
     int idx,
     T w) {
   if (persistent_weights == nullptr) {
@@ -237,9 +237,9 @@ __device__ __forceinline__ void igStoreWeight(
   persistent_weights[idx] = w;
   T uw_std = write_noise_std == nullptr ? (T)0.0 : *write_noise_std;
   if (uw_std > (T)0.0 && random_states != nullptr) {
-    curandState local_state = random_states[idx];
+    curandState local_state = random_states[idx].load();
     weights[idx] = w + uw_std * (T)curand_normal(&local_state);
-    random_states[idx] = local_state;
+    random_states[idx].store(local_state);
   } else {
     weights[idx] = w;
   }
@@ -254,7 +254,7 @@ __global__ void kernelIGSoftBoundsReference(
     int total_size,
     T *persistent_weights,
     const T *write_noise_std,
-    curandState_t *random_states) {
+    CudaRandomState *random_states) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= total_size) {
     return;
@@ -297,7 +297,7 @@ __global__ void kernelIGSoftBoundsReference(
 
 template <typename T>
 void SoftBoundsReferenceRPUDeviceCuda<T>::doInfiniteGranularityUpdate(
-    T *dev_weights, const T *grad_matrix, curandState_t *dev_states) {
+    T *dev_weights, const T *grad_matrix, CudaRandomState *dev_states) {
   int total_size = this->x_size_ * this->d_size_;
   kernelIGSoftBoundsReference<T>
       <<<ig_num_blocks(total_size), IG_THREADS_PER_BLOCK, 0, this->context_->getStream()>>>(

@@ -35,12 +35,12 @@
   T stoch_value;                                                                                   \
   curandState local_state;                                                                         \
   if (STOCHIF && tid < total_states) {                                                             \
-    local_state = random_states[tid];                                                              \
+    local_state = random_states[tid].load();                                                       \
   }
 
 #define STOCH_FINALIZE(STOCHIF)                                                                    \
   if (STOCHIF && tid < total_states) {                                                             \
-    random_states[tid] = local_state;                                                              \
+    random_states[tid].store(local_state);                                                         \
   }
 
 #define DISCRETIZE_VALUE_STOCH                                                                     \
@@ -155,7 +155,7 @@ __global__ void kernelInputManagement(
     const bool sto_round,
     const T inp_noise_std,
     const T asymmetry,
-    curandState *random_states) {
+    CudaRandomState *random_states) {
   T res = resolution;
   bool sr = sto_round && (res > (T)0.0);
   T std = inp_noise_std;
@@ -202,7 +202,7 @@ __global__ void kernelInputManagementBatch(
     const bool sto_round,
     const T inp_noise_std,
     const T asymmetry,
-    curandState *random_states) {
+    CudaRandomState *random_states) {
   bool trans = trans_in;
   const size_t total_size = size * m_batch;
 
@@ -252,7 +252,7 @@ __global__ void kernelInputBoundManagement(
     const bool sto_round,
     const T inp_noise_std,
     const T asymmetry,
-    curandState *random_states,
+    CudaRandomState *random_states,
     int *bound_exceeded) {
   T res = resolution;
   bool sr = sto_round && (res > (T)0.0);
@@ -503,7 +503,7 @@ __device__ void inputBoundManagementBatch(
     const bool sto_round,
     const T inp_noise_std,
     const T asymmetry,
-    curandState *random_states,
+    CudaRandomState *random_states,
     const int *completed,
     const size_t tid,
     const size_t total_threads) {
@@ -521,7 +521,7 @@ __device__ void inputBoundManagementBatch(
   T stoch_value;
   curandState local_state;
   if (stoch_if && tid < total_states) {
-    local_state = random_states[tid];
+    local_state = random_states[tid].load();
   }
 
   STRIDE_LOOP(
@@ -551,7 +551,7 @@ template <typename T, typename InputIteratorT>
 __global__ void kernelInputBoundManagementBatch(
     T *output, InputIteratorT input, size_t size, size_t m_batch, bool trans,
     const T *scale_values, T lower, T upper, T resolution, bool stochastic_rounding,
-    T noise, T asymmetry, curandState *random_states, const int *completed = nullptr) {
+    T noise, T asymmetry, CudaRandomState *random_states, const int *completed = nullptr) {
   inputBoundManagementBatch(
       output, input, size, m_batch, trans, scale_values, lower, upper, resolution,
       stochastic_rounding, noise, asymmetry, random_states, completed,
@@ -606,7 +606,7 @@ __global__ void kernelOutputManagement(
     const bool sto_round,
     const T out_scale,
     const T asymmetry,
-    curandState *random_states) {
+    CudaRandomState *random_states) {
   bool sr = sto_round;
   bool stoch_if = sr || std > (T)0.0;
   STOCH_DEFINITIONS(stoch_if, size);
@@ -654,7 +654,7 @@ __global__ void kernelOutputManagementBatch(
     const T sto_round,
     const T out_scale,
     const T asymmetry,
-    curandState *random_states) {
+    CudaRandomState *random_states) {
   const size_t total_size = size * m_batch;
   const bool sr = sto_round;
   const bool stoch_if = sr || std > (T)0.0;
@@ -705,7 +705,7 @@ __global__ void kernelOutputBoundManagement(
     const T out_scale,
     const bool bm_test_negative_bound,
     const T asymmetry,
-    curandState *random_states,
+    CudaRandomState *random_states,
     int *bound_exceeded) {
   T std = out_noise;
   T res = resolution;
@@ -768,7 +768,7 @@ __device__ void outputBoundManagementBatch(
     const T out_scale,
     const bool bm_test_negative_bound,
     const T asymmetry,
-    curandState *random_states,
+    CudaRandomState *random_states,
     const int *completed,
     const size_t tid,
     const size_t total_threads) {
@@ -785,7 +785,7 @@ __device__ void outputBoundManagementBatch(
   const size_t total_states = MIN(total_threads, total_size);
   curandState local_state;
   if (stoch_if && tid < total_states) {
-    local_state = random_states[tid];
+    local_state = random_states[tid].load();
   }
 
   int exceeded = 0;
@@ -850,7 +850,7 @@ __global__ void kernelOutputBoundManagementBatch(
     const T out_scale,
     const bool bm_test_negative_bound,
     const T asymmetry,
-    curandState *random_states,
+    CudaRandomState *random_states,
     const int *completed = nullptr,
     const int *full_product_required = nullptr) {
 
@@ -1668,7 +1668,7 @@ __global__ void kernelWideAdcRegisterNoise(WideAdcGroup group) {
   if (thread >= elements) {
     return;
   }
-  curandState state = tile.rng[thread];
+  curandState state = tile.rng[thread].load();
   float noisy[register_adc_samples] = {};
   // Keep the original sequence of all weight-noise draws followed by ADC draws.
   // BM-completed rows still advance weight noise but never consume the product.
@@ -1698,7 +1698,7 @@ __global__ void kernelWideAdcRegisterNoise(WideAdcGroup group) {
       }
     }
   }
-  tile.rng[thread] = state;
+  tile.rng[thread].store(state);
 }
 
 template <bool WithWeightNoise, size_t Width = 0> __global__ void kernelWideAdc(WideAdcGroup group) {
@@ -1862,14 +1862,14 @@ __global__ __launch_bounds__(BlockThreads, MinBlocks) void kernelFusedBackwardRe
   for (int element = threadIdx.x; element < width * width; element += blockDim.x) {
     transposed[element % width][element / width] = tile.weights[element];
   }
-  auto rng = tile.adc.rng[rng_index];
+  auto rng = tile.adc.rng[rng_index].load();
   for (int chunk = 0; chunk < group.chunks; ++chunk) {
     // Each virtual ADC lane sees the same chunk sequence and keeps its RNG
     // across chunks. Only the last chunk survives in the tile's diagnostics.
     fusedBackwardRead64Chunk<Mapped, BlockThreads, MaxPasses>(
         tile, transposed, rng, chunk * tile.adc.batch, chunk + 1 == group.chunks);
   }
-  tile.adc.rng[rng_index] = rng;
+  tile.adc.rng[rng_index].store(rng);
 }
 
 template <int BlockThreads, int MaxPasses, int MinBlocks>
@@ -1894,7 +1894,7 @@ __global__ __launch_bounds__(BlockThreads, MinBlocks) void kernelFusedForwardRea
   for (int element = threadIdx.x; element < width * width; element += blockDim.x) {
     weights[element / width][element % width] = tile.weights[element];
   }
-  auto rng = adc.rng[rng_index];
+  auto rng = adc.rng[rng_index].load();
   float scales[MaxPasses] = {};
   float values[MaxPasses] = {};
   unsigned finished = 0;
@@ -2019,7 +2019,7 @@ __global__ __launch_bounds__(BlockThreads, MinBlocks) void kernelFusedForwardRea
       atomicMax(tile.tile_rounds, round - 1);
     }
   }
-  adc.rng[rng_index] = rng;
+  adc.rng[rng_index].store(rng);
 }
 
 template <int BlockThreads> __global__ void kernelFinishForwardRead64Rng(FusedRead64Group group) {
@@ -2035,13 +2035,13 @@ template <int BlockThreads> __global__ void kernelFinishForwardRead64Rng(FusedRe
        lane += blockDim.x * gridDim.x) {
     const int extra_rounds = rounds - tile.tile_rounds[1 + lane / BlockThreads];
     if (extra_rounds > 0) {
-      auto rng = adc.rng[lane];
+      auto rng = adc.rng[lane].load();
       // Only weight noise consumes RNG after every row of a block completes.
       const int extra_draws = extra_rounds * (1 + (elements - 1 - lane) / period);
       for (int draw = 0; draw < extra_draws; ++draw) {
         curand_normal(&rng);
       }
-      adc.rng[lane] = rng;
+      adc.rng[lane].store(rng);
     }
   }
 }

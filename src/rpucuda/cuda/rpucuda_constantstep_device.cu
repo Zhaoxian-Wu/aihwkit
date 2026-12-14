@@ -154,7 +154,7 @@ __global__ void kernelIGConstantStep(
 
 template <typename T>
 void ConstantStepRPUDeviceCuda<T>::doInfiniteGranularityUpdate(
-    T *dev_weights, const T *grad_matrix, curandState_t *dev_states) {
+    T *dev_weights, const T *grad_matrix, CudaRandomState *dev_states) {
   UNUSED(dev_states);
   int total_size = this->x_size_ * this->d_size_;
   kernelIGConstantStep<T>

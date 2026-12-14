@@ -29,7 +29,7 @@ namespace RPU {
         const BitLineMaker<T> *blm,                                                                \
         PulsedRPUDeviceCuda<T> *rpucuda_device,                                                    \
         const PulsedUpdateMetaParameter<T> &up,                                                    \
-        curandState_t *dev_states,                                                                 \
+        CudaRandomState *dev_states,                                                               \
         int one_sided = 0,                                                                         \
         uint32_t *x_counts_chunk = nullptr,                                                        \
         uint32_t *d_counts_chunk = nullptr,                                                        \

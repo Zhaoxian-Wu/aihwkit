@@ -311,7 +311,7 @@ void elemaddpinknoise(
     const T flicker_h,
     const T flicker_wreset_tol,
     uint64_t *flicker_states,
-    curandState *rnd_states);
+    CudaRandomState *rnd_states);
 
 // to overcome compiling issues. ONLY forks for IteratorT=T * of const T * respectively. Else it
 // will cause a compilation error. To be guarded with std::is_same<>

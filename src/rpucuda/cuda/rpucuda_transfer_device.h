@@ -58,7 +58,7 @@ public:
       const BitLineMaker<T> *blm,
       const PulsedUpdateMetaParameter<T> &up,
       const T lr,
-      curandState_t *dev_states,
+      CudaRandomState *dev_states,
       int one_sided = 0,
       uint32_t *x_counts_chunk = nullptr,
       uint32_t *d_counts_chunk = nullptr,

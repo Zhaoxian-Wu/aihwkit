@@ -420,7 +420,7 @@ T VectorRPUDeviceCuda<T>::getPulseCountLearningRate(
 
 template <typename T>
 void VectorRPUDeviceCuda<T>::doInfiniteGranularityUpdate(
-    T *dev_weights, const T *grad_matrix, curandState_t *dev_states) {
+    T *dev_weights, const T *grad_matrix, CudaRandomState *dev_states) {
   if (getPar().implements() != DeviceUpdateType::Vector) {
     RPU_FATAL("Infinite granularity updates are not supported for transfer or one-sided devices.");
   }
@@ -463,7 +463,7 @@ void VectorRPUDeviceCuda<T>::runUpdateKernel(
     const BitLineMaker<T> *blm,
     const PulsedUpdateMetaParameter<T> &up,
     const T lr,
-    curandState_t *dev_states,
+    CudaRandomState *dev_states,
     int one_sided,
     uint32_t *x_counts_chunk,
     uint32_t *d_counts_chunk,

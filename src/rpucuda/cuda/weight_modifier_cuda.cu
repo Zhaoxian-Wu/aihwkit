@@ -19,7 +19,7 @@ namespace RPU {
                                                                                                    \
   curandState local_state;                                                                         \
   if (stoch_if && tid < size) {                                                                    \
-    local_state = random_states[tid];                                                              \
+    local_state = random_states[tid].load();                                                       \
   }                                                                                                \
                                                                                                    \
   for (int i_stride = 0; i_stride < size; i_stride += total_threads) {                             \
@@ -34,7 +34,7 @@ namespace RPU {
   }                                                                                                \
                                                                                                    \
   if (stoch_if && tid < size) {                                                                    \
-    random_states[tid] = local_state;                                                              \
+    random_states[tid].store(local_state);                                                         \
   }
 
 template <typename T>
@@ -48,7 +48,7 @@ __global__ void kernelModifyWeightsDiscretize(
     const bool sto_round,
     const T assumed_wmax,
     const T *wmax,
-    curandState_t *random_states) {
+    CudaRandomState *random_states) {
   const T res = res_in;
   T amax = (wmax) ? (*wmax) : assumed_wmax;
   amax = amax > (T)0.0 ? amax : (T)1.0;
@@ -79,7 +79,7 @@ __global__ void kernelModifyWeightsDoReFa(
     const T dorefa_clip,
     T assumed_wmax,
     T *wmax,
-    curandState_t *random_states) {
+    CudaRandomState *random_states) {
   T amax = (wmax) ? (*wmax) : assumed_wmax;
   amax = amax > (T)0.0 ? amax : (T)1.0;
 
@@ -114,7 +114,7 @@ __global__ void kernelModifyWeightsDiscretizeAddNormal(
     const T stddev_in,
     const T assumed_wmax,
     const T *wmax,
-    curandState_t *random_states) {
+    CudaRandomState *random_states) {
   const T res = res_in;
   const T stddev = stddev_in;
   const bool sto_round = sto_round_in;
@@ -145,7 +145,7 @@ __global__ void kernelModifyWeightsAddNormal(
     const T stddev_in,
     const T assumed_wmax,
     const T *wmax,
-    curandState_t *random_states) {
+    CudaRandomState *random_states) {
   T amax = (wmax) ? (*wmax) : assumed_wmax;
   amax = amax > (T)0.0 ? amax : (T)1.0;
 
@@ -168,7 +168,7 @@ __global__ void kernelModifyWeightsMultNormal(
     const T stddev_in,
     const T assumed_wmax,
     const T *wmax,
-    curandState_t *random_states) {
+    CudaRandomState *random_states) {
   T amax = (wmax) ? (*wmax) : assumed_wmax;
   amax = amax > (T)0.0 ? amax : (T)1.0;
 
@@ -195,7 +195,7 @@ __global__ void kernelModifyWeightsProgNoiseN(
     T *coeffs,
     const T assumed_wmax,
     const T *wmax,
-    curandState_t *random_states) {
+    CudaRandomState *random_states) {
   T amax = (wmax) ? (*wmax) : assumed_wmax;
   amax = amax > (T)0.0 ? amax : (T)1.0;
 
@@ -235,7 +235,7 @@ __global__ void kernelModifyWeightsProgNoise(
     const T p2_in,
     const T assumed_wmax,
     const T *wmax,
-    curandState_t *random_states) {
+    CudaRandomState *random_states) {
 
   T amax = (wmax) ? (*wmax) : assumed_wmax;
   amax = amax > (T)0.0 ? amax : (T)1.0;
@@ -285,7 +285,7 @@ __global__ void kernelModifyWeightsPCMNoise(
     const T log_sqrt_factor_in, // should be sqrt(log((((double) t)+t_read) / (2.0*t_read)))
     const T assumed_wmax,
     const T *wmax,
-    curandState_t *random_states) {
+    CudaRandomState *random_states) {
   T amax = (wmax) ? (*wmax) : assumed_wmax;
   amax = amax > (T)0.0 ? amax : (T)1.0;
   const T t0 = t0_in;
@@ -391,7 +391,7 @@ __global__ void kernelModifyWeightsDropConnections(
     T *new_weights,
     const T *weights,
     const T prob_in,
-    curandState_t *random_states) {
+    CudaRandomState *random_states) {
 
   const T prob = prob_in;
 

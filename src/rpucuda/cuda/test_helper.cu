@@ -39,7 +39,7 @@ namespace test_helper {
   CudaArray<uint32_t> dev_x_counts(CONTEXT, x_size *nK32 *M_BATCH, x_counts);                      \
   CudaArray<uint32_t> dev_d_counts(CONTEXT, d_size *nK32 *M_BATCH, d_counts);                      \
                                                                                                    \
-  CudaArray<curandState> dev_states(CONTEXT, STATE_SIZE);                                          \
+  CudaArray<CudaRandomState> dev_states(CONTEXT, STATE_SIZE);                                      \
   curandSetup(dev_states);                                                                         \
   CUDA_CALL(cudaDeviceSynchronize());                                                              \
                                                                                                    \

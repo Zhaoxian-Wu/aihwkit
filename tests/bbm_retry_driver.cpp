@@ -202,8 +202,8 @@ static void checkWideAdc(int batch, int out_size, bool noisy = true) {
   CudaArray<int> pending(&context, 1);
   const size_t rng_size = static_cast<size_t>(context.getSMCount()) * context.maxThreadsPerBlock();
   auto *rng = context.getRandomStates(rng_size);
-  std::vector<curandState_t> initial_rng(rng_size), expected_rng(rng_size), actual_rng(rng_size);
-  const size_t rng_bytes = rng_size * sizeof(curandState_t);
+  std::vector<CudaRandomState> initial_rng(rng_size), expected_rng(rng_size), actual_rng(rng_size);
+  const size_t rng_bytes = rng_size * sizeof(CudaRandomState);
   CUDA_CALL(cudaMemcpy(initial_rng.data(), rng, rng_bytes, cudaMemcpyDeviceToHost));
 
   auto read = [&](bool use_wide, bool use_scratch, bool fuse_adc, state_t &state) {
@@ -315,8 +315,8 @@ static void checkFusedRead64(
   CudaArray<float> dac(&context, x.size()), product(&context, x.size()), output(&context, x.size());
   CudaArray<int> pending(&context, 1);
   auto *rng = context.getRandomStates(rng_count);
-  std::vector<curandState_t> initial_rng(rng_count), reference_rng(rng_count), actual_rng(rng_count);
-  const size_t rng_bytes = rng_count * sizeof(curandState_t);
+  std::vector<CudaRandomState> initial_rng(rng_count), reference_rng(rng_count), actual_rng(rng_count);
+  const size_t rng_bytes = rng_count * sizeof(CudaRandomState);
   CUDA_CALL(cudaMemcpy(initial_rng.data(), rng, rng_bytes, cudaMemcpyDeviceToHost));
 
   auto begin_read = [&](int start, bool fused_abs_max = false) {
@@ -422,6 +422,9 @@ int main() {
     checkFusedRead64(true, false, 1, 8, 2048);
     checkFusedRead64(true, true, 1, 8, 2048);
     checkFusedRead64(false, false, 1, 8, 2048);
+    checkFusedRead64(true, false, 1, 8, 1024);
+    checkFusedRead64(true, true, 3, 8, 1024);
+    checkFusedRead64(false, false, 1, 8, 1024);
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "AssertionError: " << error.what() << '\n';

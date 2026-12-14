@@ -30,7 +30,7 @@ __global__ void kernelDriftWeights(
     const T g_offset,
     const T w_read_std_in,
 
-    curandState_t *random_states) {
+    CudaRandomState *random_states) {
 
   int tid = blockDim.x * blockIdx.x + threadIdx.x;
   int total_threads = blockDim.x * gridDim.x;
@@ -48,7 +48,7 @@ __global__ void kernelDriftWeights(
 
   curandState local_state;
   if (stoch_if && tid < size) {
-    local_state = random_states[tid];
+    local_state = random_states[tid].load();
   }
 
   for (int i_stride = 0; i_stride < size; i_stride += total_threads) {
@@ -87,7 +87,7 @@ __global__ void kernelDriftWeights(
   } // stride loop
 
   if (stoch_if && tid < size) {
-    random_states[tid] = local_state;
+    random_states[tid].store(local_state);
   }
 }
 

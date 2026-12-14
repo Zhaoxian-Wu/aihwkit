@@ -160,26 +160,30 @@ RPU_INSERT_UNIQUE_CUDA(half_t);
 #endif
 #undef RPU_INSERT_UNIQUE_CUDA
 
-__global__ void kernelCurandSetup(unsigned long long rseed, curandState_t *state, size_t n) {
+__global__ void kernelCurandSetup(unsigned long long rseed, CudaRandomState *state, size_t n) {
   size_t id = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
               static_cast<size_t>(threadIdx.x);
   /* Each thread gets same seed, a different sequence
      number, no offset */
   if (id < n) {
-    curand_init(rseed, id, 0, &state[id]);
+    curandState_t lane;
+    curand_init(rseed, id, 0, &lane);
+    state[id].store(lane);
   }
 }
 
 __global__ void kernelCurandSetupSameSeed(
-    unsigned long long rseed, curandState_t *state, size_t n) {
+    unsigned long long rseed, CudaRandomState *state, size_t n) {
   size_t id = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
               static_cast<size_t>(threadIdx.x);
   if (id < n) {
-    curand_init(rseed, 0, 0, &state[id]);
+    curandState_t lane;
+    curand_init(rseed, 0, 0, &lane);
+    state[id].store(lane);
   }
 }
 
-void curandSetup(CudaArray<curandState_t> &dev_states, unsigned long long rseed, bool same_seed) {
+void curandSetup(CudaArray<CudaRandomState> &dev_states, unsigned long long rseed, bool same_seed) {
   unsigned long long seed = rseed;
 
   if (rseed == 0) {
@@ -203,7 +207,7 @@ void curandSetup(CudaArray<curandState_t> &dev_states, unsigned long long rseed,
 
 void curandSetup(
     CudaContextPtr c,
-    std::unique_ptr<CudaArray<curandState_t>> &dev_states,
+    std::unique_ptr<CudaArray<CudaRandomState>> &dev_states,
     size_t n,
     unsigned long long rseed,
     bool same_seed) {
@@ -212,7 +216,7 @@ void curandSetup(
   }
   size_t m = (n + 31) / 32 * 32;
   c->synchronizeDevice();
-  dev_states = RPU::make_unique<CudaArray<curandState_t>>(c, m);
+  dev_states = RPU::make_unique<CudaArray<CudaRandomState>>(c, m);
   curandSetup(*dev_states, rseed, same_seed);
 }
 
@@ -782,7 +786,7 @@ void CudaContext::randUniform(float *dev_array, size_t size) {
   CURAND_CALL(curandGenerateUniform(rng_, dev_array, size));
 }
 
-curandState_t *CudaContext::getRandomStates(size_t size) {
+CudaRandomState *CudaContext::getRandomStates(size_t size) {
 
   size_t n = size;
   if (n == 0) {
@@ -1112,7 +1116,7 @@ template <typename T> void CudaArray<T>::setConst(T set_value) {
   }
 }
 
-template <> void CudaArray<curandStateXORWOW>::setConst(curandStateXORWOW set_value) {
+template <> void CudaArray<CudaRandomState>::setConst(CudaRandomState set_value) {
   RPU_FATAL("Cannot set curandstates to some values.");
 }
 
@@ -1177,13 +1181,13 @@ template <typename T> void CudaArray<T>::printNZValues(int nmax) const {
   delete[] values;
 }
 
-template <> void CudaArray<curandStateXORWOW>::printValues(int nmax) const {
+template <> void CudaArray<CudaRandomState>::printValues(int nmax) const {
   RPU_FATAL("Cannot print curandstates.");
 }
-template <> void CudaArray<curandStateXORWOW>::printNZValues(int nmax) const {
+template <> void CudaArray<CudaRandomState>::printNZValues(int nmax) const {
   RPU_FATAL("Cannot print curandstates.");
 }
-template <> void CudaArray<curandStateXORWOW>::printMatrixValues(int first_size) const {
+template <> void CudaArray<CudaRandomState>::printMatrixValues(int first_size) const {
   RPU_FATAL("Cannot print curandstates.");
 }
 
@@ -1425,7 +1429,7 @@ template class CudaArray<char>;
 template class CudaArray<int8_t>;
 template class CudaArray<uint32_t>;
 template class CudaArray<uint64_t>;
-template class CudaArray<curandStateXORWOW>;
+template class CudaArray<CudaRandomState>;
 
 // reset
 void resetCuda(int gpu_id) {

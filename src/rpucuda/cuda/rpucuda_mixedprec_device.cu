@@ -129,10 +129,10 @@ __global__ void kernelQuantizeBatchStochasticRounding(
     const int size_in,
     const int m_batch_in,
     const bool trans_in,
-    curandState *random_states) {
+    CudaRandomState *random_states) {
 
   unsigned int tid = blockDim.x * blockIdx.x + threadIdx.x;
-  curandState local_state = random_states[tid];
+  curandState local_state = random_states[tid].load();
   int size = size_in;
   int m_batch = m_batch_in;
   int total_size = size * m_batch;
@@ -154,7 +154,7 @@ __global__ void kernelQuantizeBatchStochasticRounding(
     quantized_values[idx] = value;
   }
 
-  random_states[tid] = local_state;
+  random_states[tid].store(local_state);
 }
 
 template <typename T>

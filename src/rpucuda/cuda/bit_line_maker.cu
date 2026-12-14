@@ -87,7 +87,7 @@ namespace RPU {
   CudaArray<uint32_t> dev_d_noz(c, 1);                                                             \
   CudaArray<T> dev_indata(c, size, indata);                                                        \
   dev_d_noz.setConst(0);                                                                           \
-  CudaArray<curandState> dev_states(c, NSTATES);                                                   \
+  CudaArray<CudaRandomState> dev_states(c, NSTATES);                                               \
   curandSetup(dev_states, size, fake_seed);                                                        \
   CUDA_CALL(cudaDeviceSynchronize());                                                              \
                                                                                                    \
@@ -128,7 +128,7 @@ namespace RPU {
   CudaArray<T> dev_indata(c, size *m_batch, tmp);                                                  \
   CudaArray<T> dev_indata2(c, size *m_batch, tmp);                                                 \
                                                                                                    \
-  CudaArray<curandState> dev_states(c, NSTATES);                                                   \
+  CudaArray<CudaRandomState> dev_states(c, NSTATES);                                               \
   curandSetup(dev_states, size, fake_seed);                                                        \
                                                                                                    \
   CUDA_CALL(cudaDeviceSynchronize());                                                              \
@@ -336,7 +336,7 @@ __global__ void kernelUpdateGetCounts_Linear(
     uint32_t *counts,
     uint32_t *noz,
     int Kplus1,
-    curandState *random_states,
+    CudaRandomState *random_states,
     T resolution,
     bool sto_round) {
   // call <<
@@ -366,7 +366,7 @@ __global__ void kernelUpdateGetCounts_Linear(
     curandState local_state;
 
     value = source_value[sourceId]; // not memory optimized but good  for K=32 (broadcasted)
-    local_state = random_states[tid];
+    local_state = random_states[tid].load();
 
     // input management
     negative = value < (T)0.0;
@@ -394,7 +394,7 @@ __global__ void kernelUpdateGetCounts_Linear(
         bitwise |= (1 << (kidsub + i));
       }
     }
-    random_states[tid] = local_state;
+    random_states[tid].store(local_state);
 
     if (kidsub == 0) {
       bitwise = (negative) ? (bitwise | one) : (bitwise & ~one);
@@ -569,7 +569,7 @@ __global__ void kernelUpdateGetCountsBatch_Loop2(
     uint32_t *d_noz,
     int Kplus1,
     int m_batch_in,
-    curandState *random_states,
+    CudaRandomState *random_states,
     T resolution,
     bool sto_round) {
   // call << (size (of states)/numwarpsperblock,1),warpSize*numwarpsperblock >>
@@ -589,7 +589,7 @@ __global__ void kernelUpdateGetCountsBatch_Loop2(
 
   if (tid < max_size) {
     curandState local_state;
-    local_state = random_states[tid];
+    local_state = random_states[tid].load();
 
     RPU_BLM_DEFINE_NK32;
     const uint32_t lastK32mask = LASTK32MASK;
@@ -616,7 +616,7 @@ __global__ void kernelUpdateGetCountsBatch_Loop2(
     GET_COUNTS_LOOP_BATCH(x_prob, x_size, x_counts, x_scaleprob, x_trans, out_trans);
 
     // save new random states
-    random_states[tid] = local_state;
+    random_states[tid].store(local_state);
   }
 
   NUMBER_OF_ZEROS_FINALIZE(d_noz, threadIdx.x == 0);
@@ -1026,7 +1026,7 @@ __global__ void kernelUpdateGetCountsBatch_SimpleLoop2(
     uint32_t *d_noz,
     int Kplus1_in,
     int m_batch_in,
-    curandState *random_states,
+    CudaRandomState *random_states,
     T resolution,
     bool sto_round,
     const T *scale_values = nullptr,
@@ -1079,7 +1079,7 @@ __global__ void kernelUpdateGetCountsBatch_SimpleLoop2(
 
     const T lr_div_dwmin = lr_div_dwmin_in;
 
-    curandState local_state = random_states[tid];
+    curandState local_state = random_states[tid].load();
     RPU_BLM_DEFINE_NK32;
 
     DISCRETIZE_VALUE_STOCH_DEFINITIONS;
@@ -1095,7 +1095,7 @@ __global__ void kernelUpdateGetCountsBatch_SimpleLoop2(
         x_prob, x_size, x_counts, x_scaleprob, x_trans, out_trans, /, 0, tid_nx, tid_nx);
 
     // save new random states
-    random_states[tid] = local_state;
+    random_states[tid].store(local_state);
   }
 
   NUMBER_OF_ZEROS_FINALIZE(d_noz, threadIdx.x == 0 && tid >= tid_nx);
@@ -1160,7 +1160,7 @@ __global__ void kernelUpdateGetCounts_Loop2(
     uint32_t *d_counts,
     uint32_t *d_noz,
     int Kplus1,
-    curandState *random_states,
+    CudaRandomState *random_states,
     T resolution,
     bool sto_round) {
   // call << (size/numwarpsperblock,1),warpSize*numwarpsperblock >>
@@ -1177,7 +1177,7 @@ __global__ void kernelUpdateGetCounts_Loop2(
   NUMBER_OF_ZEROS_INIT(d_noz);
 
   if (tid < max_size) {
-    curandState local_state = random_states[tid];
+    curandState local_state = random_states[tid].load();
 
     RPU_BLM_DEFINE_NK32;
     const uint32_t one = 1;
@@ -1204,7 +1204,7 @@ __global__ void kernelUpdateGetCounts_Loop2(
     GET_COUNTS_LOOP(x_prob, x_size, x_counts, x_scaleprob);
 
     // save new random states
-    random_states[tid] = local_state;
+    random_states[tid].store(local_state);
   }
 
   NUMBER_OF_ZEROS_FINALIZE(d_noz, threadIdx.x == 0);
