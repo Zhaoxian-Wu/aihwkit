@@ -63,11 +63,17 @@ template <typename T>
 void applyPerVectorDacGroup(
     const PerVectorReadDacGroup<T> &group, int count, int max_blocks, cudaStream_t stream);
 
+template <typename T> struct WeightNoiseScratch {
+  T *squared_input = nullptr;
+  T *variance = nullptr;
+  bool fuse_adc = false;
+};
+
 // One launch can process multiple private ADC buffers. The original grid
 // geometry determines which RNG state each sample advances.
 template <typename T> struct PerVectorReadAdc {
   T *output;
-  const T *product;
+  T *product;
   const T *scale;
   int *clipped;
   curandState *rng;
@@ -84,6 +90,7 @@ template <typename T> struct PerVectorReadAdc {
   T asymmetry;
   bool stochastic_rounding;
   bool test_negative_bound;
+  const T *weight_noise_variance = nullptr;
 };
 
 template <typename T> struct PerVectorReadAdcGroup {

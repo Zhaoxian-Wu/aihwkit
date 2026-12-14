@@ -19,6 +19,7 @@
 #include "cuda_util.h"
 #include "forward_backward_pass.h"
 #include "io_iterator.h"
+#include "weight_read_noise.cuh"
 
 namespace RPU {
 namespace {
@@ -243,30 +244,10 @@ __global__ void kernelOutputWeightNoiseBatch(
     const bool trans, // true if batch is the first dimension
     const T *noise_var_values,
     curandState *random_states) {
-  const size_t total_size = size * m_batch;
-  size_t tid = static_cast<size_t>(blockDim.x) * static_cast<size_t>(blockIdx.x) +
-               static_cast<size_t>(threadIdx.x);
-  T stoch_value;
-  curandState local_state;
-  size_t total_threads =
-      static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
-  size_t total_states = MIN(total_size, total_threads);
-
-  if (tid < total_states) {
-    local_state = random_states[tid];
-  }
-
-  for (size_t idx = tid; idx < total_size; idx += total_threads) {
-    T value = input[idx];
-    size_t bidx = trans ? (idx % m_batch) : (idx / size);
-    T noise_var = noise_var_values[bidx];
-    stoch_value = curand_normal(&local_state);
-    value += stoch_value * sqrt(noise_var);
-    output[idx] = value;
-  }
-  if (tid < total_states) {
-    random_states[tid] = local_state;
-  }
+  applyBatchedWeightReadNoise(
+      output, input, size, m_batch, trans, noise_var_values, random_states,
+      static_cast<size_t>(blockDim.x) * blockIdx.x + threadIdx.x,
+      static_cast<size_t>(blockDim.x) * gridDim.x);
 }
 
 template <typename T>
@@ -454,7 +435,7 @@ void ForwardBackwardPassIOManagedCuda<T>::loadExtra(
 
 template <typename T>
 void ForwardBackwardPassIOManagedCuda<T>::applyOutputWeightNoise(
-    InputOutputManager<T> &iom, const bool out_trans, const bool tranposed) {
+    InputOutputManager<T> &iom, const bool out_trans, WeightNoiseScratch<T> scratch) {
 
   auto io = iom.getIO();
   if (io.w_noise <= (T)0.0) {
@@ -473,7 +454,9 @@ void ForwardBackwardPassIOManagedCuda<T>::applyOutputWeightNoise(
   auto nblocks_om_batch = iom.getOutBlocksBatch(m_batch);
   auto nthreads = iom.getNThreads();
 
-  T *wnoise_buffer = context->template getSharedBuffer<T>(RPU_BUFFER_TEMP_1, m_batch);
+  T *wnoise_buffer = scratch.variance
+      ? scratch.variance
+      : context->template getSharedBuffer<T>(RPU_BUFFER_TEMP_1, m_batch);
 
   if (!dev_ones_ || dev_ones_->getSize() < input_size) {
     dev_ones_ = RPU::make_unique<CudaArray<T>>(context, input_size);
@@ -500,7 +483,9 @@ void ForwardBackwardPassIOManagedCuda<T>::applyOutputWeightNoise(
   } else {
     const size_t total_in_size =
         RPU::cuda::checkedSizeProduct(m_batch, input_size, "weight-noise input");
-    T *in_buffer = context->template getSharedBuffer<T>(RPU_BUFFER_TEMP_2, total_in_size);
+    T *in_buffer = scratch.squared_input
+        ? scratch.squared_input
+        : context->template getSharedBuffer<T>(RPU_BUFFER_TEMP_2, total_in_size);
 
     RPU::math::elempow2(context, in_buffer, total_in_size, in_temp);
 
@@ -513,18 +498,22 @@ void ForwardBackwardPassIOManagedCuda<T>::applyOutputWeightNoise(
         dev_ones_->getDataConst(), 1, in_buffer, (in_trans) ? m_batch : in_size, (T)0.0,
         wnoise_buffer, 1);
 
-    context->template releaseSharedBuffer<T>(RPU_BUFFER_TEMP_2);
+    if (!scratch.squared_input) {
+      context->template releaseSharedBuffer<T>(RPU_BUFFER_TEMP_2);
+    }
 
     // now we have the variance of the wnoise for each batch in the wnoise_buffer
 
     // generate and add the weight noise to the applied output
-    kernelOutputWeightNoiseBatch<<<nblocks_om_batch, nthreads, 0, context->getStream()>>>(
-        out_temp,
-        out_temp, // in-place
-        output_size, m_batch, out_trans, wnoise_buffer,
-        context->getRandomStates(nblocks_om_batch * nthreads));
+    auto *random = context->getRandomStates(nblocks_om_batch * nthreads);
+    if (!scratch.fuse_adc) {
+      kernelOutputWeightNoiseBatch<<<nblocks_om_batch, nthreads, 0, context->getStream()>>>(
+          out_temp, out_temp, output_size, m_batch, out_trans, wnoise_buffer, random);
+    }
   }
-  context->template releaseSharedBuffer<T>(RPU_BUFFER_TEMP_1);
+  if (!scratch.variance) {
+    context->template releaseSharedBuffer<T>(RPU_BUFFER_TEMP_1);
+  }
 }
 
 template <typename T>
@@ -875,7 +864,8 @@ void ForwardBackwardPassIOManagedCuda<T>::computeAnalogMVSinglePass(
     InputOutputManager<T> &iom,
     const MVParameterCuda<T> &mv_pars,
     const bool out_trans,
-    const bool transposed) {
+    const bool transposed,
+    WeightNoiseScratch<T> noise_scratch) {
 
   // input is prepared. Now do FP MV
   this->gemm(
@@ -898,7 +888,7 @@ void ForwardBackwardPassIOManagedCuda<T>::computeAnalogMVSinglePass(
   switch (io.w_noise_type) {
   case OutputWeightNoiseType::AdditiveConstant: {
     // WARNING: overwrites inBuffer
-    applyOutputWeightNoise(iom, out_trans, transposed);
+    applyOutputWeightNoise(iom, out_trans, noise_scratch);
     break;
   }
   case OutputWeightNoiseType::PCMRead: {
@@ -963,10 +953,20 @@ void computeFusedTileProducts(
 template <typename T>
 void ForwardBackwardPassIOManagedCuda<T>::computePerVectorReadAttempt(
     T *weights, T *output, InputOutputManager<T> &iom, bool backward, int *pending,
-    PerVectorReadFinish<T> *deferred, PerVectorReadAdc<T> *deferred_adc) {
+    PerVectorReadFinish<T> *deferred, PerVectorReadAdc<T> *deferred_adc,
+    WeightNoiseScratch<T> noise_scratch) {
   const auto &params = backward ? fb_pars_.bwd : fb_pars_.fwd;
-  computeAnalogMVSinglePass(weights, iom, params, false, backward);
+  const auto &io = iom.getIO();
+  // Wide ADC can replay precisely the same RNG traversal when no intervening
+  // output calibration consumes the product or advances the tile's RNG.
+  noise_scratch.fuse_adc = noise_scratch.fuse_adc && noise_scratch.variance && deferred_adc &&
+      iom.getMBatch() > 1 && io.w_noise_type == OutputWeightNoiseType::AdditiveConstant &&
+      io.w_noise > (T)0 && !io.hasNLCalibration() && io.out_noise_std <= (T)0;
+  computeAnalogMVSinglePass(weights, iom, params, false, backward, noise_scratch);
   completePerVectorReadAttempt(output, iom, backward, pending, deferred, deferred_adc);
+  if (noise_scratch.fuse_adc) {
+    deferred_adc->weight_noise_variance = noise_scratch.variance;
+  }
 }
 
 template <typename T>

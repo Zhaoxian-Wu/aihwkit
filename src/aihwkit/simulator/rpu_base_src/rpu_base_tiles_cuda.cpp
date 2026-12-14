@@ -151,10 +151,6 @@ PackedTileInputs prepareMappedTileInputs(
     const auto &scale = mapping[i];
     const int width = static_cast<int>(input.size(1));
     TORCH_CHECK(
-        scale.device() == input.device() && scale.scalar_type() == torch::kFloat32 &&
-            scale.is_contiguous() && (scale.numel() == 1 || scale.numel() == width),
-        "Expected a contiguous scalar or per-column FP32 CUDA input mapping");
-    TORCH_CHECK(
         input.numel() <= std::numeric_limits<int64_t>::max() - group.elements,
         "Packed CUDA read input exceeds supported size");
     group.tiles[i] = {
@@ -215,7 +211,8 @@ std::vector<torch::Tensor> readTiles(
     bool fuse_gemm_adc,
     bool wide_io,
     const std::vector<torch::Tensor> &one_hot_ids,
-    bool sparse_backward_retry) {
+    bool sparse_backward_retry,
+    int fused_chunks = 1) {
   const size_t count = tiles.size();
   TORCH_CHECK(count > 0 && count == raw_inputs.size(), "Expected one input per CUDA tile");
   constexpr size_t max_read_group = 128;
@@ -243,6 +240,8 @@ std::vector<torch::Tensor> readTiles(
   std::vector<torch::Tensor> outputs;
   int64_t max_input = 0, max_output = 0;
   int max_out_width = 0;
+  int max_noise_batch = 0;
+  int64_t max_noise_input = 0;
   const bool can_group = batch_adc && batch_finish && count > 1 &&
       count <= max_read_group && std::is_same_v<T_RPU, float>;
   bool grouped_product = batch_gemm && can_group && knownGroupedProductPlatform(device.index());
@@ -254,6 +253,41 @@ std::vector<torch::Tensor> readTiles(
   TORCH_CHECK(!has_coordinates || (backward && one_hot_ids.size() == count),
               "Expected one coordinate tensor per backward read");
   bool use_addressed = has_coordinates && wide_io && std::is_same_v<T_RPU, float>;
+  constexpr int fused_width = RPU::fused_backward_read_width;
+  const auto &first_input = inputs.front();
+  const int64_t first_batch = first_input.dim() > 0 && first_input.size(-1) == fused_width
+      ? first_input.numel() / fused_width : 0;
+  const int64_t rows_per_chunk = first_batch / fused_chunks;
+  const int fused_batch = rows_per_chunk == 2048 || rows_per_chunk == 8192
+      ? static_cast<int>(rows_per_chunk) : 0;
+  int fused_blocks = 0;
+  bool fused_read64 = fuse_gemm_adc && wide_io && batch_prepare && can_group && !has_coordinates &&
+      fused_batch > 0;
+  if (fused_read64) {
+    const auto *properties = at::cuda::getDeviceProperties(device.index());
+    int sm_count = 0, threads_per_block = 0;
+    CUDA_CALL(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device.index()));
+    CUDA_CALL(cudaDeviceGetAttribute(&threads_per_block, cudaDevAttrMaxThreadsPerBlock, device.index()));
+    fused_blocks = std::min(
+        fused_batch * fused_width / RPU::fused_backward_read_threads,
+        sm_count * (threads_per_block / RPU::fused_backward_read_threads));
+    const bool supported_geometry = (properties->major == 10 && properties->minor == 3) ||
+        (fused_batch == 8192 && properties->major == 12 && properties->minor == 0);
+    fused_read64 = supported_geometry &&
+        fused_batch * fused_width <= RPU::fused_backward_read_max_passes *
+            fused_blocks * RPU::fused_backward_read_threads;
+  }
+  if (fused_read64 && !backward) {
+    // The forward kernel reproduces the admitted vendor's 64-term noise norm.
+    static const bool known_norm_order = [] {
+      int major = 0, minor = 0, patch = 0;
+      return cublasGetProperty(MAJOR_VERSION, &major) == CUBLAS_STATUS_SUCCESS &&
+             cublasGetProperty(MINOR_VERSION, &minor) == CUBLAS_STATUS_SUCCESS &&
+             cublasGetProperty(PATCH_LEVEL, &patch) == CUBLAS_STATUS_SUCCESS &&
+             major == 12 && minor == 8 && patch == 4;
+    }();
+    fused_read64 = known_norm_order;
+  }
   batches.reserve(count);
   outputs.reserve(count);
   for (size_t i = 0; i < count; ++i) {
@@ -271,14 +305,40 @@ std::vector<torch::Tensor> readTiles(
     const int in_size = backward ? tile.getDSize() : tile.getXSize();
     const int out_size = backward ? tile.getXSize() : tile.getDSize();
     TORCH_CHECK(input.dim() > 0 && input.size(-1) == in_size, "Tile read input width mismatch");
+    if (mapped) {
+      const auto &scale = mapping[i];
+      TORCH_CHECK(
+          scale.device() == input.device() && scale.scalar_type() == torch::kFloat32 &&
+              scale.is_contiguous() && (scale.numel() == 1 || scale.numel() == in_size),
+          "Expected a contiguous scalar or per-column FP32 CUDA input mapping");
+    }
     const auto batch = input.numel() / in_size;
     TORCH_CHECK(batch > 0 && batch <= std::numeric_limits<int>::max(), "Invalid tile read batch");
     TORCH_CHECK(tile.supportsBatchedRead(backward), "Unsupported I/O configuration for read_many");
     batches.push_back(static_cast<int>(batch));
+    const auto &io = backward ? tile.getMetaPar().b_io : tile.getMetaPar().f_io;
+    if (fused_read64) {
+      const bool compatible_noise = backward
+          ? io.inp_noise == (T_RPU)0 && !io.inp_sto_round &&
+              io.w_noise_type == RPU::OutputWeightNoiseType::None
+          : io.w_noise_type == RPU::OutputWeightNoiseType::AdditiveConstant && io.w_noise > (T_RPU)0;
+      fused_read64 = in_size == fused_width && out_size == fused_width &&
+          batch == fused_batch * fused_chunks &&
+          io.bound_management == RPU::BoundManagementType::Iterative &&
+          io.noise_management == RPU::NoiseManagementType::AbsMax && compatible_noise &&
+          io.inp_asymmetry == (T_RPU)0 && io.ir_drop <= (T_RPU)0 && !io.hasVoltageOffsets() &&
+          !io.hasNLCalibration() && io.out_noise_std <= (T_RPU)0 && io.out_bound > (T_RPU)0;
+    }
+    if (io.w_noise_type == RPU::OutputWeightNoiseType::AdditiveConstant &&
+        !(io.w_noise <= (T_RPU)0)) {
+      max_noise_batch = std::max(max_noise_batch, batches.back());
+      if (batch > 1 || sizeof(T_RPU) < 4) {
+        max_noise_input = std::max(max_noise_input, input.numel());
+      }
+    }
     grouped_product = grouped_product && batch == batches.front() &&
         tile.supportsGroupedTileProduct(backward, static_cast<int>(batch));
     if (fuse_product || sparse_backward) {
-      const auto &io = backward ? tile.getMetaPar().b_io : tile.getMetaPar().f_io;
       const bool supported = !io.hasNLCalibration() && io.out_noise_std <= (T_RPU)0;
       fuse_product = fuse_product && grouped_product && supported;
       sparse_backward = sparse_backward && supported && batch == batches.front() &&
@@ -290,23 +350,41 @@ std::vector<torch::Tensor> readTiles(
       TORCH_CHECK(addresses.device() == device && addresses.scalar_type() == torch::kInt64 &&
                   addresses.is_contiguous() && addresses.dim() == 1 && addresses.numel() == batch,
                   "Expected a contiguous CUDA int64 coordinate per vector");
-      const auto &io = tile.getMetaPar().b_io;
       use_addressed = use_addressed && out_size <= 128 && in_size <= 128 &&
           tile.canShareBatchedInputWith(tile, true) && !io.hasNLCalibration() &&
           io.out_noise_std <= (T_RPU)0;
     }
     if (compatible_abs_max) {
-      const auto &io = tile.getMetaPar().b_io;
       compatible_abs_max = batch > 1 && io.noise_management == RPU::NoiseManagementType::AbsMax &&
                            io.nm_thres <= 0 &&
                            io.bound_management == RPU::BoundManagementType::Iterative;
     }
-    auto shape = input.sizes().vec();
-    shape.back() = out_size;
-    outputs.emplace_back(torch::empty(shape, input.options()));
     max_input = std::max(max_input, input.numel());
-    max_output = std::max(max_output, outputs.back().numel());
+    max_output = std::max(max_output, batch * out_size);
     max_out_width = std::max(max_out_width, out_size);
+  }
+  const bool fused_mapping = fused_read64 && compatible_abs_max;
+  if (fused_chunks > 1 && !fused_mapping) {
+    // The caller will keep the original row-chunk schedule for unsupported tiles.
+    return {};
+  }
+  if (fused_read64) {
+    auto packed = torch::empty(
+        {static_cast<int64_t>(count), fused_batch * fused_chunks, fused_width},
+        inputs.front().options());
+    outputs = packed.unbind(0);
+  }
+  for (size_t i = 0; i < count; ++i) {
+    if (fused_read64 && inputs[i].dim() == 2) {
+      continue;
+    }
+    auto shape = inputs[i].sizes().vec();
+    shape.back() = backward ? tiles[i]->getXSize() : tiles[i]->getDSize();
+    if (fused_read64) {
+      outputs[i] = outputs[i].view(shape);
+    } else {
+      outputs.emplace_back(torch::empty(shape, inputs[i].options()));
+    }
   }
 
   // Stable lock order also permits independent host callers that share tiles.
@@ -320,7 +398,7 @@ std::vector<torch::Tensor> readTiles(
 
   std::vector<torch::Tensor> scale_storage;
   std::vector<const T_RPU *> per_tile_scale(count, nullptr);
-  if (mapped) {
+  if (mapped && !fused_mapping) {
     for (size_t first = 0; first < count; first += RPU::tile_read_input_limit) {
       const size_t last = std::min(count, first + RPU::tile_read_input_limit);
       const std::vector<torch::Tensor> operands(inputs.begin() + first, inputs.begin() + last);
@@ -339,25 +417,49 @@ std::vector<torch::Tensor> readTiles(
     }
   }
 
-  auto flags_device = torch::empty(
-      {static_cast<int64_t>(count)}, inputs.front().options().dtype(torch::kInt32));
-  auto flags_host = torch::empty(
-      {static_cast<int64_t>(count)}, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
-  auto *pending = flags_device.data_ptr<int>();
-  auto *completed = flags_host.data_ptr<int>();
+  torch::Tensor flags_device, flags_host;
+  int *pending = nullptr, *completed = nullptr;
+  if (!fused_read64) {
+    flags_device = torch::empty(
+        {static_cast<int64_t>(count)}, inputs.front().options().dtype(torch::kInt32));
+    flags_host = torch::empty(
+        {static_cast<int64_t>(count)}, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+    pending = flags_device.data_ptr<int>();
+    completed = flags_host.data_ptr<int>();
+  }
   std::vector<size_t> active(count);
   std::iota(active.begin(), active.end(), 0);
   // Match storage and input geometry as well as the effective DAC/NM settings.
   std::vector<size_t> input_owner(count);
   std::vector<torch::Tensor> retained_dac(count);
   std::iota(input_owner.begin(), input_owner.end(), 0);
+  auto scale_owner = input_owner;
   // Packed operands occupy disjoint intervals even when raw inputs alias.
   if (share_inputs && !mapped) {
     for (size_t i = 1; i < count; ++i) {
+      const auto &io = backward ? tiles[i]->getMetaPar().b_io : tiles[i]->getMetaPar().f_io;
+      const bool stateless_scale = io.noise_management == RPU::NoiseManagementType::AbsMax &&
+          io.bound_management == RPU::BoundManagementType::Iterative;
+      const bool share_dac = tiles[i]->canShareBatchedInputWith(*tiles[i], backward);
+      if (!stateless_scale) {
+        continue;
+      }
       for (size_t j = 0; j < i; ++j) {
-        if (inputs[i].data_ptr() == inputs[j].data_ptr() &&
-            inputs[i].numel() == inputs[j].numel() && batches[i] == batches[j] &&
-            tiles[i]->canShareBatchedInputWith(*tiles[j], backward)) {
+        if (inputs[i].data_ptr() != inputs[j].data_ptr() ||
+            inputs[i].numel() != inputs[j].numel() || batches[i] != batches[j]) {
+          continue;
+        }
+        const auto &peer = backward ? tiles[j]->getMetaPar().b_io : tiles[j]->getMetaPar().f_io;
+        // The pre-noise AbsMax does not depend on the tile's quantization, RNG or DAC buffer.
+        if (scale_owner[i] == i && peer.noise_management == RPU::NoiseManagementType::AbsMax &&
+            peer.bound_management == RPU::BoundManagementType::Iterative &&
+            io.nm_thres == peer.nm_thres) {
+          scale_owner[i] = scale_owner[j];
+          if (!share_dac) {
+            break;
+          }
+        }
+        if (share_dac && tiles[i]->canShareBatchedInputWith(*tiles[j], backward)) {
           const size_t owner = input_owner[j];
           input_owner[i] = owner;
           if (!retained_dac[owner].defined()) {
@@ -378,9 +480,31 @@ std::vector<torch::Tensor> readTiles(
       std::is_same_v<T_RPU, float>;
   const int adc_limit = wide_vendor ? RPU::wide_io_limit : RPU::per_vector_adc_group_limit;
   const int adc_slots = can_batch_adc ? std::min<int>(count, adc_limit) : 1;
-  auto input_scratch = torch::empty(
+  // Fused reads use neither DAC nor product scratch. The descriptor setup
+  // still requires non-null external storage to skip the context buffers.
+  auto input_scratch = fused_read64 ? outputs.front() : torch::empty(
       {grouped_product || wide_vendor ? adc_slots : 1, max_input}, inputs.front().options());
-  auto output_scratch = torch::empty({fuse_product ? 1 : adc_slots, max_output}, inputs.front().options());
+  auto output_scratch = fused_read64 ? outputs.front()
+      : torch::empty({fuse_product ? 1 : adc_slots, max_output}, inputs.front().options());
+  // Squaring and the norm reduction can reuse the same scratch on the read stream.
+  // Wide ADC keeps each tile's variance live until the group has been converted.
+  torch::Tensor squared_noise_input, noise_variance;
+  if (!fused_read64 && max_noise_input) {
+    squared_noise_input = torch::empty({max_noise_input}, inputs.front().options());
+  }
+  if (!fused_read64 && max_noise_batch) {
+    noise_variance = torch::empty(
+        {wide_vendor ? adc_slots : 1, max_noise_batch}, inputs.front().options());
+  }
+  auto *squared_input = squared_noise_input.defined()
+      ? reinterpret_cast<T_RPU *>(squared_noise_input.template data_ptr<T>()) : nullptr;
+  auto *variance = noise_variance.defined()
+      ? reinterpret_cast<T_RPU *>(noise_variance.template data_ptr<T>()) : nullptr;
+  const auto weight_noise_scratch = [&](int slot, bool fuse_adc) {
+    return RPU::WeightNoiseScratch<T_RPU>{
+        squared_input, variance ? variance + static_cast<int64_t>(slot) * max_noise_batch : nullptr,
+        fuse_adc};
+  };
   const auto dac_scratch = [&](size_t tile) {
     const auto &buffer = retained_dac[tile].defined() ? retained_dac[tile] : input_scratch;
     return reinterpret_cast<T_RPU *>(buffer.template data_ptr<T>());
@@ -388,10 +512,11 @@ std::vector<torch::Tensor> readTiles(
   auto *product_scratch = reinterpret_cast<T_RPU *>(output_scratch.template data_ptr<T>());
   std::vector<bool> stream_set(count, false);
   std::vector<bool> initialized(count, false);
+  bool rounds_from_completion = false;
   auto release = [&] {
     for (size_t i = 0; i < count; ++i) {
       if (initialized[i]) {
-        tiles[i]->endBatchedRead(backward);
+        tiles[i]->endBatchedRead(backward, rounds_from_completion);
       }
       if (stream_set[i]) {
         tiles[i]->releaseExternalStream();
@@ -406,17 +531,69 @@ std::vector<torch::Tensor> readTiles(
       tile.setExternalStream(stream);
       stream_set[i] = true;
       initialized[i] = true;
-      const size_t owner = input_owner[i];
+      const size_t owner = scale_owner[i];
       const auto *scale = per_tile_scale[owner];
       if (!scale && owner != i) {
         scale = tiles[owner]->getBatchedReadAbsMax(backward);
       }
       tile.beginBatchedRead(
-          reinterpret_cast<const T_RPU *>(inputs[i].template data_ptr<T>()), batches[i], backward,
-          is_test, dac_scratch(i), product_scratch, scale);
+          reinterpret_cast<const T_RPU *>(inputs[i].template data_ptr<T>()),
+          fused_read64 ? fused_batch : batches[i], backward,
+          is_test, dac_scratch(i), product_scratch, scale, fused_mapping);
+    }
+    int attempts = 0;
+    if constexpr (std::is_same_v<T_RPU, float>) {
+      if (fused_read64) {
+        torch::Tensor tile_rounds;
+        if (!backward) {
+          const auto options = inputs.front().options().dtype(torch::kInt32);
+          tile_rounds = torch::zeros({static_cast<int64_t>(count), 1 + 2 * fused_blocks}, options);
+        }
+        for (size_t first = 0; first < count; first += RPU::wide_io_limit) {
+          const size_t last = std::min(count, first + RPU::wide_io_limit);
+          RPU::FusedRead64Group group{};
+          group.chunks = fused_chunks;
+          for (size_t i = first; i < last; ++i) {
+            auto &tile = *tiles[i];
+            auto &descriptor = group.tiles[i - first];
+            const auto &io = backward ? tile.getMetaPar().b_io : tile.getMetaPar().f_io;
+            auto *input = inputs[i].template data_ptr<T>();
+            descriptor.input = input;
+            if (fused_mapping) {
+              descriptor.mapping = mapping[i].data_ptr<float>();
+              descriptor.row_stride = inputs[i].stride(0);
+              descriptor.column_stride = inputs[i].stride(1);
+              descriptor.channelwise_mapping = mapping[i].numel() != 1;
+            }
+            descriptor.weights = tile.getBatchedReadWeights(backward, is_test);
+            descriptor.preparation = tile.prepareBatchedReadAttempt(input, backward);
+            RPU::PerVectorReadFinish<float> finish;
+            if (!backward) {
+              descriptor.tile_rounds = tile_rounds.data_ptr<int>() + i * (1 + 2 * fused_blocks);
+            }
+            tile.enqueueBatchedReadOutput(
+                product_scratch, outputs[i].template data_ptr<T>(), backward, descriptor.tile_rounds,
+                &finish, &descriptor.adc);
+            descriptor.input_bound = io.inp_bound;
+            descriptor.input_resolution = io.inp_res;
+            descriptor.max_factor = finish.max_factor;
+            descriptor.resolution_limit = finish.resolution_limit;
+            descriptor.input_noise = io.inp_noise;
+            descriptor.weight_noise_variance_scale = io.w_noise * io.w_noise;
+            descriptor.input_stochastic_rounding = io.inp_sto_round;
+          }
+          if (backward) {
+            RPU::applyFusedBackwardRead(group, last - first, stream);
+          } else {
+            RPU::applyFusedForwardRead(group, last - first, stream);
+          }
+        }
+        // A diagnostic dump recovers the round count from the completion records.
+        rounds_from_completion = true;
+        active.clear();
+      }
     }
     torch::Tensor sparse_input;
-    int attempts = 0;
     while (!active.empty()) {
       const bool first_attempt = attempts == 0;
       const bool use_sparse = sparse_backward && attempts >= 2;
@@ -566,7 +743,7 @@ std::vector<torch::Tensor> readTiles(
                 tiles[i]->enqueueBatchedReadAttempt(
                     inputs[i].template data_ptr<T>(), outputs[i].template data_ptr<T>(), backward,
                     is_test, pending + i, prepared_dac[slot], next_finish(), true,
-                    product, &descriptor);
+                    product, &descriptor, weight_noise_scratch(slot, true));
               }
               max_adc_blocks = std::max(max_adc_blocks, descriptor.blocks);
             }
@@ -583,7 +760,7 @@ std::vector<torch::Tensor> readTiles(
               first_attempt && input_owner[i] != i ? dac_scratch(input_owner[i]) : nullptr,
               defer ? next_finish() : nullptr, prepare,
               defer_adc ? product_scratch + max_output * adc_count : nullptr,
-              defer_adc ? &adcs.tiles[adc_count] : nullptr);
+              defer_adc ? &adcs.tiles[adc_count] : nullptr, weight_noise_scratch(0, false));
           if (defer_adc) {
             max_adc_blocks = std::max(max_adc_blocks, adcs.tiles[adc_count++].blocks);
             if (adc_count == adc_slots) {
@@ -618,6 +795,79 @@ std::vector<torch::Tensor> readTiles(
   }
   release();
   return outputs;
+}
+
+template <typename T, typename T_RPU>
+void readTilesInto(
+    const std::vector<RPU::RPUCudaPulsed<T_RPU> *> &tiles,
+    const std::vector<torch::Tensor> &inputs, torch::Tensor output,
+    const std::vector<int64_t> &offsets, const std::vector<bool> &overwrite,
+    const std::vector<torch::Tensor> &mapping, const std::vector<torch::Tensor> &row_scales,
+    const std::vector<torch::Tensor> &active, int row_chunk, bool backward, bool is_test,
+    bool fuse_gemm_adc) {
+  const auto count = tiles.size();
+  TORCH_CHECK(
+      (std::is_same_v<T_RPU, float>) && count > 0 && count <= RPU::tile_read_reduction_limit &&
+          count == inputs.size() && count == offsets.size() && count == overwrite.size() &&
+          (mapping.empty() || count == mapping.size()) && row_scales.size() == active.size() &&
+          (active.empty() || count == active.size()) && row_chunk > 0,
+      "Expected 1 to ", RPU::tile_read_reduction_limit, " FP32 CUDA read terms and a positive row chunk");
+  TORCH_CHECK(
+      output.dim() == 2 && output.is_contiguous() && output.is_cuda() &&
+          output.scalar_type() == torch::kFloat32 && output.numel() > 0,
+      "Expected a contiguous FP32 CUDA destination");
+  const int64_t rows = output.size(0);
+  std::vector<torch::Tensor> scales, masks;
+  scales.reserve(row_scales.size());
+  masks.reserve(active.size());
+  for (size_t index = 0; index < count; ++index) {
+    const auto &input = inputs[index];
+    TORCH_CHECK(
+        input.dim() == 2 && input.size(0) == rows && input.device() == output.device() &&
+            input.scalar_type() == torch::kFloat32 && !input.is_alias_of(output),
+        "Expected a separate FP32 CUDA input matrix for each tile");
+    if (!mapping.empty()) {
+      TORCH_CHECK(!mapping[index].is_alias_of(output), "Mapping aliases the read destination");
+    }
+    if (!active.empty()) {
+      TORCH_CHECK(
+          row_scales[index].numel() == rows && active[index].numel() == rows &&
+              row_scales[index].is_contiguous() && active[index].is_contiguous() &&
+              !row_scales[index].is_alias_of(output) && !active[index].is_alias_of(output),
+          "Expected a separate contiguous scale and mask per row and tile");
+      scales.push_back(row_scales[index].view({rows}));
+      masks.push_back(active[index].view({rows}));
+    }
+  }
+
+  const std::vector<torch::Tensor> no_mapping;
+  if (backward && fuse_gemm_adc && !mapping.empty() && row_chunk == 8192 && rows > row_chunk &&
+      rows % row_chunk == 0 && rows <= std::numeric_limits<int>::max()) {
+    const auto partials = readTiles<T, T_RPU>(
+        tiles, inputs, true, is_test, true, true, true, mapping, true, true, false, true, true, {},
+        false, static_cast<int>(rows / row_chunk));
+    if (!partials.empty()) {
+      accumulateReadOutputs(output, partials, offsets, overwrite, no_mapping, scales, masks);
+      return;
+    }
+  }
+  std::vector<torch::Tensor> input_chunk(count), scale_chunk(scales.size()), mask_chunk(masks.size());
+  for (int64_t start = 0; start < rows; start += row_chunk) {
+    const int64_t span = std::min<int64_t>(row_chunk, rows - start);
+    for (size_t index = 0; index < count; ++index) {
+      input_chunk[index] = inputs[index].narrow(0, start, span);
+    }
+    for (size_t index = 0; index < scales.size(); ++index) {
+      scale_chunk[index] = scales[index].narrow(0, start, span);
+      mask_chunk[index] = masks[index].narrow(0, start, span);
+    }
+    const auto partials = readTiles<T, T_RPU>(
+        tiles, input_chunk, backward, is_test, true, true, true, backward ? mapping : no_mapping,
+        true, true, false, fuse_gemm_adc, true, {}, false);
+    accumulateReadOutputs(
+        output.narrow(0, start, span), partials, offsets, overwrite,
+        backward ? no_mapping : mapping, scale_chunk, mask_chunk);
+  }
 }
 
 template <typename T>
@@ -1200,7 +1450,18 @@ void declare_rpu_tiles_cuda(py::module &m, std::string type_name_add, bool add_u
           py::arg("physical"), py::arg("learning_rate"), py::arg("completed"),
           "Queue bias-free CUDA updates in order and record the completed prefix even on failure.")
       .def_static(
-          "read_many", &readTiles<T, T_RPU>, py::arg("tiles"), py::arg("inputs"),
+          "read_many",
+          [](const std::vector<ClassPulsed *> &tiles, const std::vector<torch::Tensor> &inputs,
+             bool backward, bool is_test, bool share_inputs, bool batch_finish, bool batch_prepare,
+             const std::vector<torch::Tensor> &mapping, bool batch_mapped_abs_max, bool batch_adc,
+             bool batch_gemm, bool fuse_gemm_adc, bool wide_io,
+             const std::vector<torch::Tensor> &one_hot_ids, bool sparse_backward_retry) {
+            return readTiles<T, T_RPU>(
+                tiles, inputs, backward, is_test, share_inputs, batch_finish, batch_prepare, mapping,
+                batch_mapped_abs_max, batch_adc, batch_gemm, fuse_gemm_adc, wide_io, one_hot_ids,
+                sparse_backward_retry);
+          },
+          py::arg("tiles"), py::arg("inputs"),
           py::arg("backward") = false, py::arg("is_test") = false, py::arg("share_inputs") = true,
           py::arg("batch_finish") = true, py::arg("batch_prepare") = true,
           py::arg("backward_mapping") = std::vector<torch::Tensor>{},
@@ -1209,7 +1470,14 @@ void declare_rpu_tiles_cuda(py::module &m, std::string type_name_add, bool add_u
           py::arg("wide_io") = false,
           py::arg("one_hot_ids") = std::vector<torch::Tensor>{},
           py::arg("sparse_backward_retry") = false,
-          "Read distinct bias-free CUDA tiles with one host completion check per BM round.")
+          "Read distinct bias-free CUDA tiles with independent I/O and bound management.")
+      .def_static(
+          "read_many_into", &readTilesInto<T, T_RPU>, py::arg("tiles"), py::arg("inputs"),
+          py::arg("output"), py::arg("offsets"), py::arg("overwrite"), py::arg("mapping"),
+          py::arg("row_scales"), py::arg("active"), py::arg("row_chunk"),
+          py::arg("backward") = false, py::arg("is_test") = false,
+          py::arg("fuse_gemm_adc") = false,
+          "Read distinct CUDA tiles in row chunks and accumulate their mapped outputs in order.")
       .def_static(
           "accumulate_read_outputs", &accumulateReadOutputs, py::arg("output"),
           py::arg("partials"), py::arg("offsets"), py::arg("overwrite"), py::arg("mapping"),

@@ -298,7 +298,8 @@ public:
 
   void computePerVectorReadAttempt(
       T *weights, T *output, InputOutputManager<T> &iom, bool backward, int *pending,
-      PerVectorReadFinish<T> *deferred = nullptr, PerVectorReadAdc<T> *deferred_adc = nullptr);
+      PerVectorReadFinish<T> *deferred = nullptr, PerVectorReadAdc<T> *deferred_adc = nullptr,
+      WeightNoiseScratch<T> noise_scratch = {});
   void completePerVectorReadAttempt(
       T *output, InputOutputManager<T> &iom, bool backward, int *pending,
       PerVectorReadFinish<T> *deferred, PerVectorReadAdc<T> *deferred_adc);
@@ -310,7 +311,8 @@ protected:
       InputOutputManager<T> &iom,
       const MVParameterCuda<T> &mv_pars,
       const bool out_trans,
-      const bool transposed);
+      const bool transposed,
+      WeightNoiseScratch<T> noise_scratch = {});
 
   template <typename OutputIteratorT>
   bool computeAnalogMV(
@@ -352,8 +354,8 @@ protected:
   CudaContextPtr context_ = nullptr;
 
 private:
-  inline void
-  applyOutputWeightNoise(InputOutputManager<T> &iom, const bool out_trans, const bool tranposed);
+  inline void applyOutputWeightNoise(
+      InputOutputManager<T> &iom, const bool out_trans, WeightNoiseScratch<T> scratch);
 
   inline void applyOutputNoiseOtoO(
       InputOutputManager<T> &iom,

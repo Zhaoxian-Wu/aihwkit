@@ -39,7 +39,8 @@ public:
       const bool is_test = false,
       T *input_scratch = nullptr,
       T *output_scratch = nullptr,
-      const T *shared_abs_max = nullptr);
+      const T *shared_abs_max = nullptr,
+      bool fused_abs_max = false);
 
   template <typename InputIteratorT>
   void applyToInput(InputIteratorT dev_input);
@@ -50,6 +51,8 @@ public:
   const T *getAbsMaxScale() const {
     return shared_abs_max_ ? shared_abs_max_ : noise_manager_->getScaleValues();
   }
+  void setBatchedReadRounds(int rounds) { bound_management_round_ = rounds; }
+  void setBatchedReadRoundsFromCompletion() { rounds_from_completion_ = true; }
 
   template <typename OutputIteratorT>
   bool applyToOutput(
@@ -170,6 +173,7 @@ private:
   T reduction_due_to_bound_management_ = 0;
   T bound_management_factor_ = 2.0;
   int bound_management_round_ = 0;
+  bool rounds_from_completion_ = false;
   bool per_vector_bm_ = false;
   int per_vector_buffer_batch_ = 0;
   // Transient read state. Status: 0 active, 1 success, 2 factor limit, 3 resolution limit.

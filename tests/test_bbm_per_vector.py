@@ -31,6 +31,66 @@ def _stats(tile, direction="backward"):
     }
 
 
+@pytest.mark.parametrize("direction", ["forward", "backward"])
+def test_batched_abs_max_uses_each_tiles_threshold(direction):
+    """Aliased operands can share AbsMax even when the DAC settings differ."""
+    matrix = torch.full((8, 8), 0.125)
+    tiles = []
+    for threshold, resolution in [(0.0, 0.125), (0.0, 0.0625), (0.7, 0.0625)]:
+        io = _io()
+        io.noise_management = NM.ABS_MAX
+        io.nm_thres = threshold
+        io.inp_res = resolution
+        tiles.append(_managed_tile(matrix, io, direction, "cuda"))
+    native = [tile.tile for tile in tiles]
+    rows = torch.linspace(-2.0, 2.0, 35 * 8, device="cuda").reshape(35, 8)
+    options = {"backward": direction == "backward", "batch_adc": True, "wide_io": True}
+    expected = native[0].read_many(native, [rows] * 3, share_inputs=False, **options)
+    expected_stats = [_stats(tile, direction) for tile in tiles]
+    actual = native[0].read_many(native, [rows] * 3, **options)
+    assert_close(actual, expected, atol=0, rtol=0)
+    assert [_stats(tile, direction) for tile in tiles] == expected_stats
+
+
+@pytest.mark.parametrize("direction", ["forward", "backward"])
+def test_read_many_into_preserves_chunk_and_reduction_order(direction):
+    """The combined entry point preserves tile order, mapping and BM chunk boundaries."""
+    backward = direction == "backward"
+    io = _io()
+    io.noise_management = NM.ABS_MAX
+    tiles = [
+        _managed_tile(torch.full((8, 8), scale), io, direction, "cuda")
+        for scale in (0.125, -0.25, 0.375)
+    ]
+    native = [tile.tile for tile in tiles]
+    rows = torch.linspace(-2.0, 2.0, 35 * 8, device="cuda").reshape(35, 8)
+    inputs = [rows, rows.flip((0,)), rows]
+    mapping = [torch.full((8,), scale, device="cuda") for scale in (0.5, 1.0, 2.0)]
+    row_scales = [torch.linspace(0.5, 1.5, len(rows), device="cuda")] * 3
+    masks = [rows[:, 0] > threshold for threshold in (-1.0, 0.0, 1.0)]
+    offsets = [0, 8, 0]
+    overwrite = [True, True, False]
+    expected = rows.new_empty((len(rows), 16))
+    for start in range(0, len(rows), 12):
+        section = slice(start, start + 12)
+        outputs = native[0].read_many(
+            native, [value[section] for value in inputs], backward=backward,
+            backward_mapping=mapping if backward else [], batch_adc=True, wide_io=True,
+        )
+        native[0].accumulate_read_outputs(
+            expected[section], outputs, offsets, overwrite, [] if backward else mapping,
+            [value[section] for value in row_scales], [value[section] for value in masks],
+        )
+    expected_stats = [_stats(tile, direction) for tile in tiles]
+    actual = torch.empty_like(expected)
+    native[0].read_many_into(
+        native, inputs, actual, offsets, overwrite, mapping, row_scales, masks, 12,
+        backward=backward,
+    )
+    assert_close(actual, expected, atol=0, rtol=0)
+    assert [_stats(tile, direction) for tile in tiles] == expected_stats
+
+
 @pytest.mark.parametrize("trans", [False, True])
 @pytest.mark.parametrize(
     "nm", [NM.NONE, NM.ABS_MAX, NM.CONSTANT, NM.MAX, NM.AVERAGE_ABS_MAX, NM.ABS_MAX_NP_SUM]

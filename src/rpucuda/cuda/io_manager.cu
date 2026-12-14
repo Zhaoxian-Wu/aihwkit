@@ -9,6 +9,7 @@
 #include "checkpoint_bm_diagnostics.h"
 #include "tile_read_input.h"
 #include "tile_read_reduction.h"
+#include "weight_read_noise.cuh"
 
 #include <chrono>
 #include <cmath>
@@ -967,11 +968,13 @@ void InputOutputManager<T>::initWithInput(
     const bool is_test,
     T *input_scratch,
     T *output_scratch,
-    const T *shared_abs_max) {
+    const T *shared_abs_max,
+    bool fused_abs_max) {
 
   // save for apply
   io_ = &io;
   per_vector_bm_ = io.usesPerVectorBoundManagement();
+  rounds_from_completion_ = false;
   bm_direct_output_ = nullptr;
   temp_trans_ = input_trans;
   temp_m_batch_ = m_batch;
@@ -1024,7 +1027,7 @@ void InputOutputManager<T>::initWithInput(
   // AbsMax has no running state. A shared scale is transient and is
   // consumed only by the first round of iterative per-vector BM.
   shared_abs_max_ = shared_abs_max;
-  if (!shared_abs_max_) {
+  if (!shared_abs_max_ && !fused_abs_max) {
     noise_manager_->compute(dev_input, io.noise_management, io, m_batch, input_trans, is_test);
   }
 
@@ -1462,7 +1465,6 @@ void InputOutputManager<T>::dumpExtra(RPU::state_t &extra, const std::string pre
   if (checkpoint_bm_diagnostics && per_vector_bm_ && dev_bm_gain_ && io_ &&
       !io_->isPerfect() && io_->bound_management != BoundManagementType::None) {
     // Diagnostics only: these fields do not resume an in-flight read.
-    RPU::insert(state, "bm_rounds", bound_management_round_);
     RPU::insert(state, "bm_batch", temp_m_batch_);
     RPU::insert(state, "bm_gain", dev_bm_gain_);
     RPU::insert(state, "bm_scale", dev_scale_values_);
@@ -1474,6 +1476,11 @@ void InputOutputManager<T>::dumpExtra(RPU::state_t &extra, const std::string pre
                             "bm_completion_round", "bm_final_clipped_coordinates"}) {
       state[key].resize(temp_m_batch_);
     }
+    const auto &rounds = state.at("bm_completion_round");
+    RPU::insert(
+        state, "bm_rounds",
+        rounds_from_completion_ ? static_cast<int>(*std::max_element(rounds.begin(), rounds.end()))
+                                : bound_management_round_);
   }
 
   // will not handle buffers in to store data between applyToInput and applyToOutput
@@ -1576,7 +1583,7 @@ void reduceTileReads(
 #define OARG(NUM_T) , const bool, const bool, const int *
 #define IARG(NUM_T)                                                                                \
   , const IOMetaParameter<NUM_T> &, const int, const int, const bool, const NUM_T, const bool,        \
-      NUM_T *, NUM_T *, const NUM_T *
+      NUM_T *, NUM_T *, const NUM_T *, bool
 
 template void preparePerVectorReadGroup<float>(
     const PerVectorReadPreparationGroup<float> &, int, int, cudaStream_t);
@@ -1647,17 +1654,396 @@ __global__ void kernelWideDac(WideDacGroup group) {
   applyPerVectorDacTile(group.tiles[blockIdx.y]);
 }
 
-__global__ void kernelWideAdc(WideAdcGroup group) {
+constexpr size_t register_adc_samples = 4;
+constexpr size_t register_adc_width = 64;
+
+__global__ void kernelWideAdcRegisterNoise(WideAdcGroup group) {
   const auto &tile = group.tiles[blockIdx.y];
   if (blockIdx.x >= tile.blocks) {
     return;
   }
+  const size_t thread = static_cast<size_t>(tile.threads) * blockIdx.x + threadIdx.x;
+  const size_t stride = static_cast<size_t>(tile.threads) * tile.blocks;
+  const size_t elements = register_adc_width * tile.batch;
+  if (thread >= elements) {
+    return;
+  }
+  curandState state = tile.rng[thread];
+  float noisy[register_adc_samples] = {};
+  // Keep the original sequence of all weight-noise draws followed by ADC draws.
+  // BM-completed rows still advance weight noise but never consume the product.
+#pragma unroll
+  for (size_t sample = 0; sample < register_adc_samples; ++sample) {
+    const size_t index = thread + sample * stride;
+    if (index < elements) {
+      const float draw = curand_normal(&state);
+      const size_t row = index / register_adc_width;
+      if (tile.completed[row] == 0) {
+        noisy[sample] = tile.product[index] + draw * sqrt(tile.weight_noise_variance[row]);
+      }
+    }
+  }
+#pragma unroll
+  for (size_t sample = 0; sample < register_adc_samples; ++sample) {
+    const size_t index = thread + sample * stride;
+    const size_t row = index / register_adc_width;
+    if (index < elements && tile.completed[row] == 0) {
+      int crossings;
+      const float value = readAdcValue(
+          noisy[sample], tile.scale[row], tile.noise, tile.lower, tile.upper, tile.resolution,
+          tile.asymmetry, tile.stochastic_rounding, tile.test_negative_bound, state, crossings);
+      tile.output[index] = value * tile.out_scale;
+      if (crossings) {
+        atomicAdd(&tile.clipped[row], crossings);
+      }
+    }
+  }
+  tile.rng[thread] = state;
+}
+
+template <bool WithWeightNoise, size_t Width = 0> __global__ void kernelWideAdc(WideAdcGroup group) {
+  const auto &tile = group.tiles[blockIdx.y];
+  if (blockIdx.x >= tile.blocks) {
+    return;
+  }
+  const size_t width = Width ? Width : tile.width;
+  const size_t thread = static_cast<size_t>(tile.threads) * blockIdx.x + threadIdx.x;
+  const size_t stride = static_cast<size_t>(tile.threads) * tile.blocks;
+  if (WithWeightNoise && tile.weight_noise_variance) {
+    // Each thread owns the same product elements and RNG state in both passes.
+    // The first pass advances weight noise even for rows accepted by earlier BM rounds.
+    applyBatchedWeightReadNoise(
+        tile.product, tile.product, width, tile.batch, false, tile.weight_noise_variance,
+        tile.rng, thread, stride);
+  }
   outputBoundManagementBatch(
-      tile.output, tile.product, tile.width, tile.batch, false, tile.scale, tile.clipped, nullptr,
+      tile.output, tile.product, width, tile.batch, false, tile.scale, tile.clipped, nullptr,
       tile.noise, tile.lower, tile.upper, tile.resolution, tile.stochastic_rounding, tile.out_scale,
-      tile.test_negative_bound, tile.asymmetry, tile.rng, tile.completed,
-      static_cast<size_t>(tile.threads) * blockIdx.x + threadIdx.x,
-      static_cast<size_t>(tile.threads) * tile.blocks);
+      tile.test_negative_bound, tile.asymmetry, tile.rng, tile.completed, thread, stride);
+}
+
+template <bool Mapped, int BlockThreads, int MaxPasses>
+__device__ void fusedBackwardRead64Chunk(
+    const FusedRead64Tile &tile, const float (&transposed)[64][65], curandState &rng,
+    int row_offset, bool diagnostics) {
+  constexpr int width = fused_backward_read_width;
+  constexpr int rows_per_block = BlockThreads / width;
+  const auto &prep = tile.preparation;
+  const auto &adc = tile.adc;
+  const int column = threadIdx.x % width;
+  const int local_row = threadIdx.x / width;
+  const int first_row = blockIdx.x * rows_per_block;
+  const int period = gridDim.x * rows_per_block;
+  const int waves = 1 + (adc.batch - 1 - first_row) / period;
+
+  __shared__ float projected[rows_per_block][width];
+  __shared__ float warp_maxima[MaxPasses][rows_per_block * 2];
+  __shared__ int warp_crossings[rows_per_block * 2];
+  float inputs[MaxPasses] = {};
+  float scales[MaxPasses] = {};
+  unsigned finished = 0;
+#pragma unroll
+  for (int wave = 0; wave < MaxPasses; ++wave) {
+    const int row = first_row + local_row + wave * period;
+    const bool valid = wave < waves && row < adc.batch;
+    if constexpr (Mapped) {
+      if (wave < waves) {
+        const float value = valid
+            ? __fmul_rn(tile.input[(row_offset + row) * tile.row_stride + column * tile.column_stride],
+                        tile.mapping[tile.channelwise_mapping ? column : 0])
+            : 0.0f;
+        inputs[wave] = value;
+        float maximum = fabsf(value);
+        for (int offset = 16; offset > 0; offset >>= 1) {
+          maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, offset));
+        }
+        if (column == 0 || column == 32) {
+          warp_maxima[wave][2 * local_row + column / 32] = maximum;
+        }
+      }
+    } else if (valid) {
+      inputs[wave] = tile.input[row * width + column];
+      scales[wave] = prep.nm[row];
+    }
+  }
+  if constexpr (Mapped) {
+    __syncthreads();
+#pragma unroll
+    for (int wave = 0; wave < MaxPasses; ++wave) {
+      if (wave < waves) {
+        scales[wave] =
+            fmaxf(warp_maxima[wave][2 * local_row], warp_maxima[wave][2 * local_row + 1]);
+      }
+    }
+  }
+
+  // The strided positions of each virtual ADC thread run in the same
+  // round-major order as the unfused read, including partially active rounds.
+  int round = 1;
+  float gain = 1.0f;
+  bool pending;
+  do {
+    pending = false;
+    for (int wave = 0; wave < waves; ++wave) {
+      const int row = first_row + local_row + wave * period;
+      const unsigned wave_bit = 1u << wave;
+      const bool active = row < adc.batch && (finished & wave_bit) == 0;
+      if (!__syncthreads_or(active)) {
+        continue;
+      }
+      const float scale = scales[wave];
+      int crossings = 0;
+      if (active) {
+        float x = scale > 0.0f ? inputs[wave] / scale : inputs[wave];
+        if (tile.input_resolution > 0.0f) {
+          x = tile.input_resolution * rintf(x / tile.input_resolution);
+        }
+        x = x > tile.input_bound ? tile.input_bound : x;
+        projected[local_row][column] = x < -tile.input_bound ? -tile.input_bound : x;
+      }
+      __syncthreads();
+      if (active) {
+        float value = 0.0f;
+#pragma unroll
+        for (int k = 0; k < width; ++k) {
+          value = __fmaf_rn(projected[local_row][k], transposed[k][column], value);
+        }
+        value = readAdcValue(
+            value, scale, adc.noise, adc.lower, adc.upper, adc.resolution, adc.asymmetry,
+            adc.stochastic_rounding, adc.test_negative_bound, rng, crossings);
+        adc.output[static_cast<int64_t>(row_offset + row) * width + column] = value * adc.out_scale;
+      }
+      const unsigned mask = __ballot_sync(0xffffffffu, crossings != 0);
+      if (column == 0 || column == 32) {
+        warp_crossings[2 * local_row + column / 32] = __popc(mask);
+      }
+      __syncthreads();
+      if (active) {
+        const int clipped = warp_crossings[2 * local_row] + warp_crossings[2 * local_row + 1];
+        int status = 0;
+        if (clipped == 0) {
+          status = 1;
+        } else {
+          if (gain > tile.max_factor) {
+            status = 2;
+          } else if (tile.resolution_limit >= 0.0f && gain > tile.resolution_limit) {
+            status = 3;
+          }
+        }
+        if (status) {
+          finished |= wave_bit;
+          if (diagnostics && column == 0) {
+            prep.status[row] = status;
+            prep.failures[row] = round - (clipped == 0);
+            prep.completion_round[row] = round;
+            prep.clipped[row] = clipped;
+            prep.scale[row] = scale;
+            prep.gain[row] = gain;
+          }
+        } else {
+          scales[wave] *= 2.0f;
+          pending = true;
+        }
+      }
+    }
+    ++round;
+    gain *= 2.0f;
+  } while (__syncthreads_or(pending));
+
+}
+
+template <bool Mapped, int BlockThreads, int MaxPasses, int MinBlocks>
+__global__ __launch_bounds__(BlockThreads, MinBlocks) void kernelFusedBackwardRead64(
+    FusedRead64Group group) {
+  constexpr int width = fused_backward_read_width;
+  const auto &tile = group.tiles[blockIdx.y];
+  const int rng_index = blockIdx.x * blockDim.x + threadIdx.x;
+  __shared__ float transposed[width][width + 1];
+  for (int element = threadIdx.x; element < width * width; element += blockDim.x) {
+    transposed[element % width][element / width] = tile.weights[element];
+  }
+  auto rng = tile.adc.rng[rng_index];
+  for (int chunk = 0; chunk < group.chunks; ++chunk) {
+    // Each virtual ADC lane sees the same chunk sequence and keeps its RNG
+    // across chunks. Only the last chunk survives in the tile's diagnostics.
+    fusedBackwardRead64Chunk<Mapped, BlockThreads, MaxPasses>(
+        tile, transposed, rng, chunk * tile.adc.batch, chunk + 1 == group.chunks);
+  }
+  tile.adc.rng[rng_index] = rng;
+}
+
+template <int BlockThreads, int MaxPasses, int MinBlocks>
+__global__ __launch_bounds__(BlockThreads, MinBlocks) void kernelFusedForwardRead64(
+    FusedRead64Group group) {
+  constexpr int width = fused_backward_read_width;
+  constexpr int rows_per_block = BlockThreads / width;
+  const auto &tile = group.tiles[blockIdx.y];
+  const auto &prep = tile.preparation;
+  const auto &adc = tile.adc;
+  const int column = threadIdx.x % width;
+  const int local_row = threadIdx.x / width;
+  const int first_row = blockIdx.x * rows_per_block;
+  const int period = gridDim.x * rows_per_block;
+  const int waves = 1 + (adc.batch - 1 - first_row) / period;
+  const int rng_index = (first_row + local_row) * width + column;
+
+  __shared__ float weights[width][width];
+  __shared__ float projected[MaxPasses][rows_per_block][width];
+  __shared__ float variance[MaxPasses][rows_per_block];
+  __shared__ int warp_crossings[MaxPasses][2 * rows_per_block];
+  for (int element = threadIdx.x; element < width * width; element += blockDim.x) {
+    weights[element / width][element % width] = tile.weights[element];
+  }
+  auto rng = adc.rng[rng_index];
+  float scales[MaxPasses] = {};
+  float values[MaxPasses] = {};
+  unsigned finished = 0;
+  for (int wave = 0; wave < waves; ++wave) {
+    const int row = first_row + local_row + wave * period;
+    if (row < adc.batch) {
+      scales[wave] = prep.nm[row];
+    }
+  }
+  int round = 1;
+  float gain = 1.0f;
+  bool pending;
+  do {
+    pending = false;
+    // Preserve the RNG order of DAC, weight noise, then ADC within a round.
+    for (int wave = 0; wave < waves; ++wave) {
+      const int row = first_row + local_row + wave * period;
+      if (row < adc.batch && (finished & (1u << wave)) == 0) {
+        const float scale = scales[wave];
+        float input = tile.input[row * width + column];
+        input = scale > 0.0f ? input / scale : input;
+        if (tile.input_resolution > 0.0f) {
+          input /= tile.input_resolution;
+          if (tile.input_stochastic_rounding) {
+            input += curand_uniform(&rng) - 0.5f;
+          }
+          input = tile.input_resolution * rintf(input);
+        }
+        if (tile.input_noise > 0.0f) {
+          input += tile.input_noise * curand_normal(&rng);
+        }
+        input = input > tile.input_bound ? tile.input_bound : input;
+        projected[wave][local_row][column] = input < -tile.input_bound ? -tile.input_bound : input;
+      }
+    }
+    __syncthreads();
+
+    for (int wave = 0; wave < waves; ++wave) {
+      const int row = first_row + local_row + wave * period;
+      const bool active = row < adc.batch && (finished & (1u << wave)) == 0;
+      if (active && column < 4) {
+        // Match the admitted vendor GEMV's 64-term square-sum order.
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = column; k < width; k += 4) {
+          const float value = projected[wave][local_row][k];
+          sum = __fadd_rn(sum, __fmul_rn(value, value));
+        }
+        sum = __fadd_rn(sum, __shfl_xor_sync(0xf, sum, 2, 4));
+        sum = __fadd_rn(sum, __shfl_xor_sync(0xf, sum, 1, 4));
+        if (column == 0) {
+          variance[wave][local_row] = sum * tile.weight_noise_variance_scale;
+        }
+      }
+    }
+    __syncthreads();
+
+    for (int wave = 0; wave < waves; ++wave) {
+      const int row = first_row + local_row + wave * period;
+      if (row < adc.batch) {
+        // Weight noise advances for completed rows as long as another row in the tile retries.
+        const float draw = curand_normal(&rng);
+        if ((finished & (1u << wave)) == 0) {
+          float product = 0.0f;
+#pragma unroll
+          for (int k = 0; k < width; ++k) {
+            product = __fmaf_rn(projected[wave][local_row][k], weights[k][column], product);
+          }
+          values[wave] = product + draw * sqrtf(variance[wave][local_row]);
+        }
+      }
+    }
+
+    for (int wave = 0; wave < waves; ++wave) {
+      const int row = first_row + local_row + wave * period;
+      const bool active = row < adc.batch && (finished & (1u << wave)) == 0;
+      int crossings = 0;
+      if (active) {
+        const float value = readAdcValue(
+            values[wave], scales[wave], adc.noise, adc.lower, adc.upper, adc.resolution,
+            adc.asymmetry, adc.stochastic_rounding, adc.test_negative_bound, rng, crossings);
+        adc.output[row * width + column] = value * adc.out_scale;
+      }
+      const unsigned mask = __ballot_sync(0xffffffffu, crossings != 0);
+      if (column == 0 || column == 32) {
+        warp_crossings[wave][2 * local_row + column / 32] = __popc(mask);
+      }
+    }
+    __syncthreads();
+
+    for (int wave = 0; wave < waves; ++wave) {
+      const int row = first_row + local_row + wave * period;
+      const unsigned wave_bit = 1u << wave;
+      const bool active = row < adc.batch && (finished & wave_bit) == 0;
+      if (active) {
+        const int clipped =
+            warp_crossings[wave][2 * local_row] + warp_crossings[wave][2 * local_row + 1];
+        const int status = clipped == 0 ? 1 : (gain > tile.max_factor ? 2 :
+            (tile.resolution_limit >= 0.0f && gain > tile.resolution_limit ? 3 : 0));
+        if (status) {
+          finished |= wave_bit;
+          if (column == 0) {
+            prep.status[row] = status;
+            prep.failures[row] = round - (clipped == 0);
+            prep.completion_round[row] = round;
+            prep.clipped[row] = clipped;
+            prep.gain[row] = gain;
+            prep.scale[row] = scales[wave];
+          }
+        } else {
+          scales[wave] *= 2.0f;
+          pending = true;
+        }
+      }
+    }
+    ++round;
+    gain *= 2.0f;
+  } while (__syncthreads_or(pending));
+  if (threadIdx.x == 0) {
+    tile.tile_rounds[1 + blockIdx.x] = round - 1;
+    if (round > 2) {
+      atomicMax(tile.tile_rounds, round - 1);
+    }
+  }
+  adc.rng[rng_index] = rng;
+}
+
+template <int BlockThreads> __global__ void kernelFinishForwardRead64Rng(FusedRead64Group group) {
+  const auto &tile = group.tiles[blockIdx.y];
+  const int rounds = *tile.tile_rounds;
+  if (rounds <= 1) {
+    return;
+  }
+  const auto &adc = tile.adc;
+  const int period = adc.blocks * adc.threads;
+  const int elements = adc.batch * adc.width;
+  for (int lane = blockIdx.x * blockDim.x + threadIdx.x; lane < period;
+       lane += blockDim.x * gridDim.x) {
+    const int extra_rounds = rounds - tile.tile_rounds[1 + lane / BlockThreads];
+    if (extra_rounds > 0) {
+      auto rng = adc.rng[lane];
+      // Only weight noise consumes RNG after every row of a block completes.
+      const int extra_draws = extra_rounds * (1 + (elements - 1 - lane) / period);
+      for (int draw = 0; draw < extra_draws; ++draw) {
+        curand_normal(&rng);
+      }
+      adc.rng[lane] = rng;
+    }
+  }
 }
 
 } // namespace
@@ -1670,7 +2056,56 @@ void applyWideDac(const WideDacGroup &group, int count, int max_blocks, cudaStre
 
 void applyWideAdc(const WideAdcGroup &group, int count, int max_blocks, cudaStream_t stream) {
   const dim3 grid(max_blocks, count);
-  kernelWideAdc<<<grid, group.tiles[0].threads, 0, stream>>>(group);
+  const auto has_weight_noise = [](const auto &tile) { return tile.weight_noise_variance; };
+  const auto noise_fits = [](const auto &tile) {
+    return tile.weight_noise_variance && tile.completed &&
+        tile.width == register_adc_width && (tile.noise > 0.0f || tile.stochastic_rounding) &&
+        register_adc_width * tile.batch <=
+            register_adc_samples * static_cast<size_t>(tile.blocks) * tile.threads;
+  };
+  if (std::all_of(group.tiles, group.tiles + count, noise_fits)) {
+    kernelWideAdcRegisterNoise<<<grid, group.tiles[0].threads, 0, stream>>>(group);
+  } else if (std::any_of(group.tiles, group.tiles + count, has_weight_noise)) {
+    kernelWideAdc<true><<<grid, group.tiles[0].threads, 0, stream>>>(group);
+  } else if (std::all_of(group.tiles, group.tiles + count,
+                        [](const auto &tile) { return tile.width == register_adc_width; })) {
+    // A fixed width lets CUDA derive the row index without a runtime division.
+    kernelWideAdc<false, register_adc_width><<<grid, group.tiles[0].threads, 0, stream>>>(group);
+  } else {
+    kernelWideAdc<false><<<grid, group.tiles[0].threads, 0, stream>>>(group);
+  }
+  CUDA_CALL(cudaGetLastError());
+}
+
+void applyFusedBackwardRead(const FusedRead64Group &group, int count, cudaStream_t stream) {
+  static_assert(sizeof(FusedRead64Group) < 4096);
+  const auto &adc = group.tiles[0].adc;
+  if (adc.batch * adc.width <= 3 * adc.blocks * adc.threads && group.tiles[0].mapping) {
+    const dim3 grid(2 * adc.blocks, count);
+    kernelFusedBackwardRead64<true, 256, 3, 3><<<grid, 256, 0, stream>>>(group);
+  } else if (group.tiles[0].mapping) {
+    const dim3 grid(adc.blocks, count);
+    kernelFusedBackwardRead64<true, 512, 4, 1><<<grid, 512, 0, stream>>>(group);
+  } else {
+    const dim3 grid(adc.blocks, count);
+    kernelFusedBackwardRead64<false, 512, 4, 1><<<grid, 512, 0, stream>>>(group);
+  }
+  CUDA_CALL(cudaGetLastError());
+}
+
+void applyFusedForwardRead(const FusedRead64Group &group, int count, cudaStream_t stream) {
+  static_assert(sizeof(FusedRead64Group) < 4096);
+  const auto &adc = group.tiles[0].adc;
+  const dim3 repair_grid(8, count);
+  if (adc.batch * adc.width <= 3 * adc.blocks * adc.threads) {
+    kernelFusedForwardRead64<256, 3, 4><<<dim3(2 * adc.blocks, count), 256, 0, stream>>>(group);
+    CUDA_CALL(cudaGetLastError());
+    kernelFinishForwardRead64Rng<256><<<repair_grid, 256, 0, stream>>>(group);
+  } else {
+    kernelFusedForwardRead64<512, 4, 2><<<dim3(adc.blocks, count), 512, 0, stream>>>(group);
+    CUDA_CALL(cudaGetLastError());
+    kernelFinishForwardRead64Rng<512><<<repair_grid, 256, 0, stream>>>(group);
+  }
   CUDA_CALL(cudaGetLastError());
 }
 

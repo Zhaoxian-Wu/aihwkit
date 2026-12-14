@@ -610,13 +610,13 @@ template <typename T> const T *RPUCudaPulsed<T>::getBatchedReadAbsMax(bool backw
 template <typename T>
 void RPUCudaPulsed<T>::beginBatchedRead(
     const T *input, int batch, bool backward, bool is_test, T *input_scratch, T *output_scratch,
-    const T *shared_abs_max) {
+    const T *shared_abs_max, bool fused_abs_max) {
   auto &iom = *(backward ? b_iom_ : f_iom_);
   const auto &io = backward ? getMetaPar().b_io : getMetaPar().f_io;
   iom.initWithInput(
       input, io, backward ? this->getDSize() : this->getXSize(), batch, false,
       backward ? this->getBwdAlpha() : this->getFwdAlpha(), !backward && is_test, input_scratch,
-      output_scratch, shared_abs_max);
+      output_scratch, shared_abs_max, fused_abs_max);
 }
 
 template <typename T>
@@ -629,7 +629,7 @@ template <typename T>
 void RPUCudaPulsed<T>::enqueueBatchedReadAttempt(
     const T *input, T *output, bool backward, bool is_test, int *pending, T *shared_dac,
     PerVectorReadFinish<T> *deferred, bool prepared, T *product,
-    PerVectorReadAdc<T> *deferred_adc) {
+    PerVectorReadAdc<T> *deferred_adc, WeightNoiseScratch<T> noise_scratch) {
   auto &iom = *(backward ? b_iom_ : f_iom_);
   T *private_dac = iom.getInBuffer();
   T *private_product = iom.getOutBuffer();
@@ -642,7 +642,7 @@ void RPUCudaPulsed<T>::enqueueBatchedReadAttempt(
   }
   fb_pass_->computePerVectorReadAttempt(
       this->getFBWeightsCuda(!backward && is_test), output, iom, backward, pending, deferred,
-      deferred_adc);
+      deferred_adc, noise_scratch);
   iom.setInBuffer(private_dac);
   iom.setOutBuffer(private_product);
 }
@@ -685,8 +685,13 @@ void RPUCudaPulsed<T>::enqueueBatchedReadOutput(
   iom.setOutBuffer(original);
 }
 
-template <typename T> void RPUCudaPulsed<T>::endBatchedRead(bool backward) {
-  (backward ? b_iom_ : f_iom_)->releaseBuffer();
+template <typename T>
+void RPUCudaPulsed<T>::endBatchedRead(bool backward, bool rounds_from_completion) {
+  auto &iom = *(backward ? b_iom_ : f_iom_);
+  if (rounds_from_completion) {
+    iom.setBatchedReadRoundsFromCompletion();
+  }
+  iom.releaseBuffer();
 }
 
 template <typename T>
