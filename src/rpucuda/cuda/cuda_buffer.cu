@@ -7,6 +7,11 @@
 #include "cuda_buffer.h"
 #include "cuda_util.h"
 
+#if defined(RPU_TORCH_CUDA_BUFFERS)
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAStream.h>
+#endif
+
 namespace RPU {
 
 #if defined(RPU_TORCH_CUDA_BUFFERS)
@@ -42,7 +47,11 @@ template <typename T> T *CudaBuffer<T>::get(CudaContextPtr c, size_t size) {
     } else {
       options = options.dtype(at::kFloat);
     }
-    c->synchronize();
+    const auto torch_stream = c10::cuda::getCurrentCUDAStream(c->getGPUId());
+    // A fresh allocation on the consumer stream is already ordered by the allocator.
+    if ((buffer_.defined() && buffer_.is_cuda()) || c->getStream() != torch_stream.stream()) {
+      c->synchronize();
+    }
     buffer_ = at::empty(dims, options);
   }
   tmp_context_ = c;
@@ -64,7 +73,13 @@ template <typename T> CudaBuffer<T>::CudaBuffer(const CudaBuffer<T> &other) {
 template <typename T> void CudaBuffer<T>::release() {
   // explicitly delete to save memory (memory is cached in torch)
   if (tmp_context_ != nullptr) {
-    tmp_context_->synchronize();
+    const auto torch_stream = c10::cuda::getCurrentCUDAStream(tmp_context_->getGPUId());
+    if (buffer_.use_count() == 1 && tmp_context_->getStream() == torch_stream.stream()) {
+      // Keep storage in use by queued kernels from being recycled on another stream.
+      c10::cuda::CUDACachingAllocator::recordStream(buffer_.storage().data_ptr(), torch_stream);
+    } else {
+      tmp_context_->synchronize();
+    }
     buffer_ = at::empty(std::vector<int64_t>{});
     tmp_context_ = nullptr;
   }
